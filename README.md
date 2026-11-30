@@ -1,0 +1,276 @@
+# origin-vm-mcp
+
+**Let AI agents drive Origin (2021+/2026 tested) inside a Windows VM — from macOS or Linux — to produce publication-quality scientific figures, with editable `.opju` projects as deliverables.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Origin](https://img.shields.io/badge/Origin-2021%2B%20(2026%20tested)-blue)](https://www.originlab.com/)
+![Python](https://img.shields.io/badge/Python-3.10%2B%20%7C%203.12%20guest-3776AB?logo=python&logoColor=white)
+![Platform](https://img.shields.io/badge/host-macOS%20%7C%20Linux-black?logo=apple&logoColor=white)
+![Guest](https://img.shields.io/badge/guest-Windows%2011%20%2B%20Parallels-0078D4?logo=parallels&logoColor=white)
+![Protocol](https://img.shields.io/badge/protocol-MCP-8A2BE2)
+![Export](https://img.shields.io/badge/export-PNG%20600dpi%20%7C%20PDF%20%7C%20TIF-2EA043)
+![Style](https://img.shields.io/badge/default%20style-NPG%20%2F%20Nature-E64B35)
+![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)
+
+**English** | [Chinese](README.zh-CN.md)
+
+`origin-vm-mcp` is an [MCP](https://modelcontextprotocol.io) server that lets Claude Code, Codex, ZCode, OpenCode, DeepSeek Harness (or any MCP client) plot data with **OriginLab Origin** running in a Windows Parallels VM, while the agent works on macOS/Linux. Data goes in through shared folders, figures come back as **inline PNGs the agent can visually verify**, and every figure ships with an editable Origin project.
+
+## Demo
+
+![origin-vm-mcp demo GIF](docs/media/origin-vm-mcp-demo.gif)
+
+*End-to-end run (GIF, autoplay, 1080p): one request in Claude Code drives Origin
+inside the Parallels VM — data in, four E–V curves, 600 dpi export, editable
+`.opju` saved back to the shared folder. Video:
+[4K UHD](docs/media/origin-vm-mcp-demo-4k.mp4) ·*
+
+---
+
+Built and battle-tested for computational materials science workflows (MLIP parity, EOS, phonons, RDF/MSD, strain–stress, NEB, GCMC isotherms, PXRD, band/DOS…) — see [examples/](examples/) for a complete worked example.
+
+---
+
+## Why
+
+Origin produces the kind of journal-grade, fully editable figures reviewers and collaborators expect — something matplotlib cannot replace when the deliverable is an `.opju` project. But Origin only runs on Windows, and the COM automation surface is notoriously fragile (session-bound, dialog-happy, async imports). This project packages all of that hard-won knowledge into:
+
+- a **zero-dependency guest bridge** (stdlib HTTP + pywin32) that tames Origin inside the VM,
+- a **host-side MCP server** (single Python file) that any MCP client can launch,
+- and an **opinionated default style** (NPG / Nature palette, journal conventions) that the user can always override.
+
+## Architecture
+
+```
+macOS / Linux host                              Windows VM / guest (10.211.55.x)
+┌────────────────────────────┐   HTTP (token)  ┌────────────────────────────────┐
+│ MCP client (Claude Code,   │ ───────────────▶│ guest/origin_api.py            │
+│ Codex, ZCode, OpenCode…)   │                 │  · stdlib http.server, :8765   │
+│        │ stdio             │ ◀───────────────│  · PID-scoped dialog watchdog  │
+│ host/origin_mcp_server.py  │   JSON + PNG    │  · async import polling        │
+│  (mcp SDK, any Python≥3.10)│                 │  ── COM ──▶ Origin 2021+/2026  │
+└────────────────────────────┘                 └────────────────────────────────┘
+        data & exports flow through the Parallels shared folder (\\Mac\Home ↔ /Users/…)
+```
+
+Design decisions and the Origin COM pathologies that forced them are documented in `docs/phase0-report.md` (rot-based COM, dialog watchdog, async `impasc`, dataset-name coloring, …).
+
+## Requirements
+
+| Component | Host (macOS/Linux) | Guest (Windows) |
+|---|---|---|
+| Origin | — | **2021 or newer** (tested on 2026 b10.3) |
+| Python | ≥ 3.10 with `mcp>=1.2,<2`, `pillow`, `numpy` | 3.9–3.12 (ARM64 native works great on Windows-on-ARM) with `pywin32` |
+| Virtualization | Parallels Desktop (any edition) | Parallels Tools installed, user logged into the desktop session |
+| Network | guest reachable (default `http://10.211.55.3:8765`) | TCP port 8765 open from the host subnet |
+
+> **Why a VM?** Origin's COM server only runs inside an interactive Windows desktop session and cannot be reached across OSes. A VM + in-guest HTTP bridge is the only robust way to drive it from macOS/Linux. The same bridge also works **without a VM** on a plain Windows machine (point the host at `http://localhost:8765`).
+
+## Install with your AI agent (recommended)
+
+The whole setup is scripted, so the fastest path is to **let your coding agent do it**.
+Prerequisites (the "unorthodox but honest" checklist):
+
+1. your MacBook is online,
+2. [Parallels Desktop](https://www.parallels.com/) installed with a Windows 11 VM,
+   Parallels Tools installed and a user logged into the desktop session,
+3. **Origin 2021 or newer installed and licensed inside that VM**,
+4. VM and host can reach the internet.
+
+Install any of these coding agents first (all drive the flow below):
+
+| Agent | GitHub |
+|---|---|
+| Claude Code | https://github.com/anthropics/claude-code |
+| OpenAI Codex CLI | https://github.com/openai/codex |
+| OpenCode | https://github.com/sst/opencode |
+| Gemini CLI | https://github.com/google-gemini/gemini-cli |
+| ZCode / DeepSeek Harness | CN-distributed MCP clients; any client that speaks stdio MCP works |
+
+Then paste this prompt (fill in your VM name):
+
+```text
+Install origin-vm-mcp from https://github.com/agrh/origin-vm-mcp following its README:
+
+1. Host side: clone the repo to ~/Codes/origin-vm-mcp, unzip
+   origin-vm-mcp-src.zip (same folder) so guest/ and host/ are present, create a
+   Python 3.10+ venv, pip install "mcp>=1.2,<2" pillow numpy, and generate a
+   token at .api_token.
+2. Guest side: my Parallels VM is named "<VM NAME>" (find it with prlctl list --all).
+   Using `prlctl exec "<VM NAME>" cmd /c ...`, copy guest/install.ps1 and
+   guest/origin_api.py from the shared folder into the VM and run install.ps1 in an
+   elevated PowerShell with ORIGIN_API_TOKEN set to my token. The script finds the
+   newest Origin, installs Python + pywin32 if needed, opens TCP 8765 for the
+   Parallels subnet and registers the OriginAPI logon task.
+3. Read back the guest IP and the token, then configure THIS client to launch
+   host/origin_mcp_server.py via stdio with ORIGIN_VM_URL set to my guest IP.
+4. Verify end to end with host/origin_vm.py doctor and a small test plot, and
+   report any failure honestly.
+```
+
+A fully manual walkthrough follows, if you prefer to drive every step yourself.
+
+## Quick start
+
+### 1. Guest side (Windows VM) — one command
+
+Clone the repo and unzip `origin-vm-mcp-src.zip` (contains `guest/`, `host/`,
+`examples/`, …) into a folder that the VM can see, e.g. the Parallels shared
+folder. Then in an **elevated PowerShell** inside that folder:
+
+```powershell
+Expand-Archive .\origin-vm-mcp-src.zip -DestinationPath .\src
+cd .\src\guest
+powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
+```
+
+The installer:
+1. finds the newest installed Origin (2021+ required),
+2. installs Python 3.12 if needed (native ARM64 on Windows-on-ARM, no emulation),
+3. pip-installs `pywin32` + `pillow`,
+4. generates and stores an API token (or accepts `ORIGIN_API_TOKEN` from the host),
+5. opens TCP 8765 in Windows Firewall restricted to the Parallels subnet,
+6. registers a **logon scheduled task** `OriginAPI` that runs the bridge headless (`pythonw`) inside the interactive session — required because Origin's COM server cannot cross session boundaries.
+
+It prints the guest IP, port and token at the end. Re-running is safe (idempotent).
+
+### 2. Host side (macOS/Linux)
+
+```bash
+git clone https://github.com/agrh/origin-vm-mcp.git
+cd origin-vm-mcp
+python3 -m venv .venv
+.venv/bin/pip install "mcp>=1.2,<2" pillow numpy
+python3 -c 'import secrets;print(secrets.token_hex(16))' > .api_token
+# put the SAME token into the guest (guest\install.ps1 or C:\OriginProbe\api_token)
+```
+
+Sanity check:
+
+```bash
+curl -s -H "Authorization: Bearer $(cat .api_token)" http://10.211.55.3:8765/health
+# {"status": "ok", "origin_running": true, ...}
+```
+
+### 3. Connect your MCP client
+
+**Claude Code**
+
+```bash
+claude mcp add origin-plot -s user -- \
+  /path/to/origin-vm-mcp/.venv/bin/python \
+  /path/to/origin-vm-mcp/host/origin_mcp_server.py
+```
+
+**Codex** (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.origin-plot]
+command = "/path/to/origin-vm-mcp/.venv/bin/python"
+args = ["/path/to/origin-vm-mcp/host/origin_mcp_server.py"]
+startup_timeout_sec = 60
+```
+
+**ZCode** (`~/.zcode/cli/config.json`)
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "origin-plot": {
+        "type": "stdio",
+        "command": "/path/to/origin-vm-mcp/.venv/bin/python",
+        "args": ["/path/to/origin-vm-mcp/host/origin_mcp_server.py"],
+        "env": { "ORIGIN_VM_URL": "http://10.211.55.3:8765" },
+        "timeoutMs": 60000
+      }
+    }
+  }
+}
+```
+
+**OpenCode** (`opencode.jsonc`)
+
+```jsonc
+{ "mcp": { "origin-plot": {
+    "type": "local",
+    "command": ["/path/to/origin-vm-mcp/.venv/bin/python",
+                "/path/to/origin-vm-mcp/host/origin_mcp_server.py"] } } }
+```
+
+**DeepSeek Harness** — register the same stdio command in `cordis.patch.yml` with `failOnStartupError: false`, `toolCallTimeoutMs: 300000`.
+
+The host server reads `ORIGIN_VM_URL` (default `http://10.211.55.3:8765`) and `ORIGIN_API_TOKEN` (or the `.api_token` file next to the repo).
+
+## Tools exposed to the agent
+
+| Tool | Purpose |
+|---|---|
+| `origin_status` | Origin version/build, active window, installed builds, recent dialogs |
+| `project_new` / `project_open` / `project_save` | project lifecycle (`.opju`); `project_open` uses the native arg-launch pathway (macOS paths are mapped to the VM automatically) |
+| `project_inventory` | list worksheet books + graph pages |
+| `data_load` | create a worksheet from a 2-D array (PutWorksheet path) |
+| `data_from_file` | import CSV/TXT/XLSX with row-complete polling |
+| `worksheet_read` | read data back for verification |
+| `graph_create` | plot columns; `plot_type` line/scatter/linesym/column/area; `colors` NPG palette |
+| `graph_add_plot` | append a curve to an existing page |
+| `graph_style` | axis titles, ranges, legend — every setting is **verified by LabTalk readback** |
+| `graph_export` | PNG inline (agent sees it) + pdf/tif; **default 600 dpi** |
+| `graph_inspect` | deterministic readback of axes/titles/legend |
+| `graph_merge`, `placeholder_panel`, `page_delete` | composites and housekeeping |
+| `labtalk` | escape hatch with `read` map for verified readbacks |
+
+### User control & defaults
+
+Colors follow the **NPG / Nature palette** by default (`npg_red #E64B35, npg_cyan #4DBBD5, npg_teal #00A087, npg_navy #3C5488, …`) but the **user always has the final say**: pass `colors=["npg_navy","npg_orange"]`, a single palette name, an index, or raw `[r,g,b]` to any plotting tool. Style (fonts, sizes, line widths) inherits the Origin template — apply your journal theme afterwards in Origin if needed.
+
+Exports default to **600 dpi PNG** (DPI metadata written so Word/PPT insert at correct physical size); pass `dpi=0` for native or choose `pdf`/`tif`.
+
+## Worked example
+
+`examples/` is a self-contained demo over a **synthetic** EOS dataset
+(Birch-Murnaghan-like curves for 4 frameworks):
+
+```bash
+python examples/make_demo_data.py    # generate the synthetic CSV (numpy)
+python examples/plot_demo.py         # drive Origin: import -> group plot ->
+                                     # style -> 600 dpi export -> demo.opju
+```
+
+The EOS recipe is a short function built on the public tools
+(`data_load`/`data_from_file` -> `graph_create` (group plot) -> `graph_style`
+-> `graph_export` -> `project_save`) — copy it and adapt it to your own data.
+Outputs land in `examples/figures/`.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `VM (…8765) unreachable` | VM paused / net adapter down / bridge not started | `prlctl resume "Windows 11"`; `prlctl set "Windows 11" --device-connect net0`; `schtasks /run /tn OriginAPI` |
+| COM call times out, `worker_busy_s` grows | modal dialog blocking Origin | watchdog auto-dismisses; check `dialogs_recent` in `/health`; rerun `host/origin_vm.py deploy` to restart the bridge |
+| Curves black / color wrong | pre-2026-11-29 build | update to ≥ `e733ebe` (explicit dataset-name coloring) |
+| Curves flat/truncated after CSV import | import polled incomplete | update to ≥ `e733ebe` (row-count polling), always pass `expect_rows` |
+| `merge_graph` fails (>4 pages) | Origin X-Function limitation | single-page export fallback (driver does this automatically) |
+| Blank panels where structures should be | text objects unreachable via COM | intentional placeholders — assemble in Word/PPT |
+
+## Known limitations
+
+- Origin COM is session-bound: the bridge must run inside the logged-in desktop session (the scheduled task handles this). RDP/logout breaks it.
+- Per-curve coloring of **appended** plots is unreliable on some builds (first plot always colors correctly); the full-numeric `data_load` pathway colors correctly.
+- Pages living inside sub-folders may not be addressable by short name (`Graph7` under `/Folder1/`) — keep plots at project root.
+- LabTalk dialogs hang COM forever; the watchdog closes them but avoid dialog-producing commands (`type -n`, interactive X-Functions).
+
+## Repository layout
+
+```
+guest/    VM-side bridge: origin_api.py (stdlib HTTP + pywin32), install.ps1
+host/     MCP server (origin_mcp_server.py) + origin_vm.py helper (doctor/up/deploy)
+examples/ synthetic demo data + EOS demo driver (make_demo_data.py, plot_demo.py)
+skill/    origin-plot agent skill (usage workflow + MLIP figure recipes)
+tests/    MCP stdio end-to-end test
+docs/     phase0 feasibility report, SETUP manual, per-client configs
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). OriginLab Origin is commercial software and must be licensed separately; this project is not affiliated with OriginLab.
