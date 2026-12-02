@@ -597,10 +597,39 @@ def op_graph_create(params):
         ws.Activate()
         graphs = []
         code = PLOT_CODES.get(ptype, 201)
-        if len(ycols) > 1:
+        if colors and len(ycols) > 1:
+            # SEQUENTIAL plot: one plotxy per curve (first creates the
+            # page, the rest append via ogl:=), each colored explicitly.
+            # Grouped plotxy masks per-plot `set -c/-cf` styling, so this
+            # is the path that honors the caller's colors.
+            specs = colors if isinstance(colors, list) else [colors] * len(ycols)
+            for i, y in enumerate(ycols):
+                if i == 0:
+                    eng.app.Execute("plotxy iy:=(%d,%d) plot:=%d;"
+                                    % (xcol, y, code))
+                    time.sleep(0.6)
+                    graphs.append({"graph": str(eng.app.LTStr("%H")),
+                                   "plot_code": code, "group": False})
+                else:
+                    g = graphs[0]["graph"]
+                    eng.app.Execute(
+                        "plotxy iy:=(%d,%d) plot:=%d ogl:=[%s]1!;"
+                        % (xcol, y, code, g))
+                    time.sleep(0.6)
+                ds = str(eng.app.LTStr("%C"))
+                rgb = _color_rgb(specs[i] if i < len(specs) else None)
+                if ds and ds not in ("0", "") and rgb:
+                    eng.app.Execute("set %s -c color(%d,%d,%d); "
+                                    "set %s -cf color(%d,%d,%d);"
+                                    % (ds, rgb[0], rgb[1], rgb[2],
+                                       ds, rgb[0], rgb[1], rgb[2]))
+            if graphs:
+                eng.app.Execute("win -a %s;" % graphs[0]["graph"])
+        elif len(ycols) > 1:
             # GROUP plot: one plotxy call draws all curves and Origin's
             # built-in color list cycles automatically (the only reliable
-            # multi-curve coloring path over COM on 2021+/2026).
+            # multi-curve coloring path over COM on 2021+/2026 when no
+            # explicit colors are requested).
             pairs = ",".join("(%d,%d)" % (xcol, y) for y in ycols)
             rc = eng.app.Execute("plotxy iy:=((%s)) plot:=%d;" % (pairs, code))
             graphs.append({"graph": str(eng.app.LTStr("%H")),

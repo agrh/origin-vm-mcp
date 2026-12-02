@@ -131,11 +131,12 @@ def worksheet_read(book: str, max_rows: int = 50) -> str:
 
 @mcp.tool()
 def graph_create(book: str, ycols: list = None, xcol: int = 1,
-                 plot_type: str = "scatter") -> str:
-    """Create a graph from worksheet `book`. `ycols` are Y column numbers (1-based); `plot_type` in {line, scatter, linesym, column, area}. Returns the graph page names."""
+                 plot_type: str = "scatter", colors: list = None) -> str:
+    """Create a graph from worksheet `book`. `ycols` are Y column numbers (1-based); `plot_type` in {line, scatter, linesym, column, area}. `colors` (one per ycol, or a single spec) accepts NPG names (npg_red/...), palette indices, or [r,g,b]. Returns the graph page names."""
     return json.dumps(_require_ok(_call(
         "graph_create", {"book": book, "ycols": ycols or [2], "xcol": xcol,
-                         "plot_type": plot_type})), ensure_ascii=False)
+                         "plot_type": plot_type, "colors": colors})),
+        ensure_ascii=False)
 
 
 @mcp.tool()
@@ -187,12 +188,16 @@ def graph_style(graph: str = None, x_title: str = None, y_title: str = None,
 @mcp.tool()
 def graph_export(graph: str = None, fmt: str = "png",
                  out_dir: str = "/Users/dfan/origin_figs",
-                 dpi: int = 600) -> str:
+                 dpi: int = 600):
     """Export a graph (default: active graph) as png/pdf/tif into `out_dir`.
     PNG is upscaled to `dpi` (default 600, pass dpi=0 to keep native) and the
     DPI metadata is written so Word/PPT insert at the correct physical size.
     The image is returned inline so you can visually verify it. Colors: pass
     NPG palette names via graph_create/graph_add_plot `colors`/`color`."""
+    # NOTE: no return annotation on purpose -- the SDK builds a structured
+    # output model from `-> str` and then a (Image, str) tuple fails
+    # pydantic validation; without it the tuple unfolds into
+    # image + text content, which is the documented behavior.
     res = _require_ok(_call("graph_export", {"graph": graph, "fmt": fmt,
                                              "dir": out_dir}))
     if fmt == "png" and res.get("png_base64"):
