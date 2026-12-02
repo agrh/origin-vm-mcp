@@ -249,9 +249,40 @@ Outputs land in `examples/figures/`.
 | `VM (…8765) unreachable` | VM paused / net adapter down / bridge not started | `prlctl resume "Windows 11"`; `prlctl set "Windows 11" --device-connect net0`; `schtasks /run /tn OriginAPI` |
 | COM call times out, `worker_busy_s` grows | modal dialog blocking Origin | watchdog auto-dismisses; check `dialogs_recent` in `/health`; rerun `host/origin_vm.py deploy` to restart the bridge |
 | Curves black / color wrong | pre-2026-11-29 build | update to ≥ `e733ebe` (explicit dataset-name coloring) |
-| Curves flat/truncated after CSV import | import polled incomplete | update to ≥ `e733ebe` (row-count polling), always pass `expect_rows` |
-| `merge_graph` fails (>4 pages) | Origin X-Function limitation | single-page export fallback (driver does this automatically) |
-| Blank panels where structures should be | text objects unreachable via COM | intentional placeholders — assemble in Word/PPT |
+| Curves flat/truncated after CSV import | import polled incomplete | update to ≥ `e733ebe` (row-count polling) |
+| Export succeeds but 0 bytes / "File Exists!" in `dialogs_recent` | page has a Long Name: `expGraph` names the file after it and the bridge's pre-delete misses | export before setting `page.longname$`, or delete the `<longname>.png` target first |
+| Appended curve missing after save/reopen | page created via `plotxy ogl:=` onto a nonexistent page name (transient, not persisted) | create the page with a plain `plotxy` first; append with `ogl:=` afterwards |
+| Styles (colors/symbols/dashes) gone after save/reopen | styled via `layer.plotN.*` (live-only) | style via `set <sheet>_<colLetter>` (persists) |
+| Bridge returns an empty HTTP body occasionally | rapid back-to-back requests race the worker | retry the call (the op may or may not have run — verify by readback) |
+
+## Validated LabTalk idioms (save → reopen round trips, Origin 2026)
+
+These were established while scripting ~20 publication panels; violating
+any of them silently produces empty or unstyled files:
+
+- **Page creation**: the first curve must be a plain `plotxy iy:=…`
+  (it creates the page). `ogl:=[Name]1!` onto a nonexistent page name
+  builds a transient page whose plots do not survive `Save()`.
+- **Appends**: `plotxy … ogl:=[Graph1]1!` onto an existing page is safe
+  and persists, but can fail silently under rapid bridge calls — verify
+  each append landed (e.g. count `\l(n)` entries in the default
+  `legend.text$` via `graph_inspect`) and retry.
+- **Error bars**: `plotxy iy:=(x,y,err)` with the err column designated
+  type 5.
+- **Per-series styling**: `set <sheet>_<colLetter> -c/-cf/-k/-d/-w`
+  (color / fill / symbol / dash / width) persists with the project.
+  `layer.plotN.*` applies live but is lost on save. `set -k` codes:
+  0 square, 1 circle, 2 triangle-up, 3 triangle-down, 4 diamond,
+  5 plus, 6 cross.
+- **Legend**: `legend.text$` with REAL CR/LF characters between entries
+  persists; the two-character `\r\n` sequence is stored literally.
+  `%H` readback is unreliable (has returned `""`); page names after a
+  fresh project are deterministic — don't read back what you can
+  predict.
+- **Text X columns** plot as categorical axes; text Y columns are
+  refused by `plotxy`. For several series over the same categories,
+  share ONE text-X column (per-book text X assigns category indices
+  independently and misaligns series).
 
 ## Known limitations
 
@@ -259,6 +290,10 @@ Outputs land in `examples/figures/`.
 - Per-curve coloring of **appended** plots is unreliable on some builds (first plot always colors correctly); the full-numeric `data_load` pathway colors correctly.
 - Pages living inside sub-folders may not be addressable by short name (`Graph7` under `/Folder1/`) — keep plots at project root.
 - LabTalk dialogs hang COM forever; the watchdog closes them but avoid dialog-producing commands (`type -n`, interactive X-Functions).
+- `data_from_file` imports CSV/TXT only (`impasc`); XLSX is not supported despite the tool docstring.
+- `merge_graph` is unreliable for >4 pages and cannot be activated
+  against a chosen page from here; prefer exporting single panels and
+  assembling composites in Origin interactively.
 
 ## Repository layout
 

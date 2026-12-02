@@ -122,9 +122,9 @@ def doctor():
     finally:
         s.close()
     report["health"] = health()
-    # origin running in guest?
+    # origin running in guest? (2018 = Origin95_64, 2021+/2026 = Origin64)
     report["guest_origin"] = guest_exec(
-        "tasklist | findstr /i Origin95") or "(not running)"
+        "tasklist | findstr /i \"Origin64 Origin95\"") or "(not running)"
     for k, v in report.items():
         print("%-22s %s" % (k, v))
     return report
