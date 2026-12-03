@@ -27,7 +27,7 @@ VM 里的 Origin——数据导入、group plot NPG 配色、600 dpi 导出、�
 
 ---
 
-本工具为计算材料学工作流打造并经真实论文全图族实测（MLIP parity、EOS、声子、RDF/MSD、应力–应变、NEB、GCMC 等温线、PXRD、能带/DOS…）——完整实战示例见 [examples/](examples/)。
+为做计算模拟的同行打造（不限方法与领域）：第一性原理/机器学习势（parity、EOS、声子、RDF/MSD、应力–应变、NEB、GCMC 等温线、PXRD、能带/DOS）、分子动力学与光谱（瀑布堆叠谱）、化学反应动力学（误差棒曲线、Arrhenius 拟合）、统计采样（直方图/箱线图）、二维参数扫描（等高线/热图）……只要你要画"期刊要的图"，工具就是通用的——完整实战示例见 [examples/](examples/)。
 
 ---
 
@@ -200,15 +200,20 @@ startup_timeout_sec = 60
 | 工具 | 用途 |
 |---|---|
 | `origin_status` | Origin 版本/构建、活动窗口、已装版本、近期弹窗 |
-| `project_new` / `project_open` / `project_save` | 工程生命周期（`.opju`）；`project_open` 走原生 argv 启动路径（macOS 路径自动映射进 VM） |
+| `project_new` / `project_open` / `project_save` | 工程生命周期（`.opju`）；`project_open` 走原生 argv 启动路径，并**校验打开的确实是所请求的文件**（会话恢复抢局自动重试），未完成时返回 `{"status": "opening"}`，重调同一工具继续轮询（macOS 路径自动映射进 VM） |
 | `project_inventory` | 列出工作簿与图页 |
 | `data_load` | 用二维数组建工作表（PutWorksheet 通路） |
-| `data_from_file` | 导入 CSV/TXT/XLSX，带行数完整轮询 |
+| `data_from_file` | 导入 CSV/TXT（含空白分隔的 `.dat`），带行数完整轮询；**拒绝错列数（ragged）CSV**（错位列会静默画出空白/平线图），混合文本/数字列与"引号内含换行"（impasc 会截断）给警告 |
 | `worksheet_read` | 回读数据用于校验 |
-| `graph_create` | 绘制列；`plot_type` line/scatter/linesym/column/area；多列自动 group plot（内置彩色循环） |
-| `graph_add_plot` | 向已有图页追加曲线 |
+| `worksheet_stats` | 列级统计（n/数值/文本/min/max/mean），走 COM 读取——损坏工程上安全（LabTalk `stat` 会崩 Origin） |
+| `graph_create` | 绘制列；`plot_type` line/scatter/linesym/column/area/histogram/box/waterfall/bar/stackarea/stackbar；`errcol` 给曲线加 Y 误差棒；多列自动 group plot（内置彩色循环），显式 `colors` 时逐线上色 |
+| `graph_add_plot` | 向已有图页追加曲线（`errcol` 同样支持） |
+| `heatmap` | 二维场图：等高线/热图——直接传二维网格数组，或传工作表的 x/y/z 三列（二维参数扫描的常见输出） |
+| `fit_linear` | 闭式线性回归（返回 slope/intercept/r²/n，可用 `x_from`/`x_to` 限定区间，如 Arrhenius 高温段）；`draw_to` 把拟合线画进已有图页（≥5 行补齐书，避免保存后不渲染） |
 | `graph_style` | 轴标题、范围、图例——每项设置都经 **LabTalk 回读验证** |
-| `graph_export` | PNG 内嵌返回（Agent 可目检）+ pdf/tif；**默认 600 dpi** |
+| `graph_export` | PNG 内嵌返回（Agent 可目检）+ pdf/tif；**默认 600 dpi**；结果带 **`blank_check`** 判定（象限分布像素检测，识别"存出来就是空白"的图） |
+| `graph_plots` | 列出图页的 dataplot（序号+数据集名）——建图/追加/保存重开后的在图校验 |
+| `legend_set` | 经重生成通道重建图例（每行都有 swatch）：列标签、1/2 列配对（`\l(n) %(n)` 自动标签）、附加注记行、数据坐标定位 |
 | `graph_inspect` | 轴/标题/图例的确定性回读 |
 | `graph_merge`、`placeholder_panel`、`page_delete` | 合成图与整理 |
 | `labtalk` | 逃生舱，`read` 映射用于已验证回读 |
@@ -258,7 +263,7 @@ guest/    VM 侧桥：origin_api.py（标准库 HTTP + pywin32）、install.ps1
 host/     MCP 服务器（origin_mcp_server.py）+ origin_vm.py 助手（doctor/up/deploy）
 examples/ 合成示例数据 + EOS demo 驱动（make_demo_data.py、plot_demo.py）
 skill/    origin-plot agent skill（使用工作流 + MLIP 图族配方）
-tests/    MCP stdio 端到端测试与 9 用例健壮性套件
+tests/    MCP stdio 端到端测试、离线单元测试、18 用例健壮性套件
 docs/     phase0 可行性报告、SETUP 手册、各客户端配置
 ```
 

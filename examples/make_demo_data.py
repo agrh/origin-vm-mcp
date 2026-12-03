@@ -99,3 +99,47 @@ write("demo_selectivity.csv", ["P_bar", "framework_A", "framework_B", "framework
        for x in p2])
 
 print("ALL DEMO DATA ->", OUT)
+
+# ---- multi-domain additions (2026-12-04): any simulation peer, not just DFT/MLIP
+
+# 11. chemical kinetics: first-order decay with sampling error (errcol)
+t = np.linspace(0, 30, 40)
+conc = 100 * np.exp(-0.12 * t) + rng.normal(0, 1.2, t.size)
+write("demo_kinetics.csv", ["time_s", "conc_mM", "conc_err_mM"],
+      [[round(x, 2), round(c, 3), round(e, 2)]
+       for x, c, e in zip(t, conc, np.abs(rng.normal(2.0, 0.6, t.size)) + 0.5)])
+
+# 12. Arrhenius: ln(k) vs 1000/T is linear -> fit_linear returns -Ea/R
+invT = np.linspace(1.0, 3.0, 12)          # 1000/T  (T = 333..1000 K)
+lnk = 24.0 - 5.2 * invT + rng.normal(0, 0.06, invT.size)
+write("demo_arrhenius.csv", ["invT_kK", "ln_k", "ln_k_err"],
+      [[round(x, 4), round(y, 4), round(e, 4)]
+       for x, y, e in zip(invT, lnk, np.abs(rng.normal(0.05, 0.02, invT.size)))])
+
+# 13. stacked spectra (waterfall): 3 components + noise
+wl = np.linspace(200, 800, 200)
+def band(c, w, h):
+    return h * np.exp(-((wl - c) / w) ** 2)
+spec = [band(280, 30, 80) + 0.9 * band(520, 40, 30) + rng.normal(0, 1.5, wl.size),
+        band(400, 45, 70) + 0.8 * band(650, 50, 25) + rng.normal(0, 1.5, wl.size),
+        band(330, 25, 55) + band(700, 35, 45) + rng.normal(0, 1.5, wl.size)]
+write("demo_spectra.csv", ["wavelength_nm", "run_1", "run_2", "run_3"],
+      [[round(x, 1)] + [round(v, 3) for v in row]
+       for x, row in zip(wl, zip(*spec))])
+
+# 14. sampled energies at 3 temperatures (histogram / box)
+rows = []
+for mu, sig, n in ((-12.0, 1.2, 400), (-8.0, 2.0, 400), (-4.0, 3.2, 400)):
+    for v in rng.normal(mu, sig, n):
+        rows.append([round(float(v), 4)])
+write("demo_samples.csv", ["E_meV"], rows)
+
+# 15. 2-D parameter scan (contour/heatmap): rate(T, pH) triads
+triads = []
+for ti, T in enumerate(np.linspace(280, 380, 21)):
+    for pi, pH in enumerate(np.linspace(2, 9, 15)):
+        k = 0.05 * np.exp(-2400 / T) * (10 ** (-0.35 * abs(pH - 6.5)))
+        triads.append([round(float(T), 1), round(float(pH), 2), round(float(k), 7)])
+write("demo_scan2d.csv", ["T_K", "pH", "rate_s-1"], triads)
+
+print("multi-domain demo data written")

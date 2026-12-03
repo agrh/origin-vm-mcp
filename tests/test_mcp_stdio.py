@@ -23,6 +23,18 @@ async def main():
             tools = await session.list_tools()
             names = [t.name for t in tools.tools]
             print("TOOLS(%d): %s" % (len(names), ", ".join(names)))
+            # every documented tool must actually be registered (a bare
+            # function without @mcp.tool() is invisible to agents -- the
+            # legend_set regression of 2026-12-04)
+            expected = {"origin_status", "project_new", "project_open",
+                        "project_save", "project_inventory", "data_load",
+                        "data_from_file", "worksheet_read", "worksheet_stats",
+                        "graph_create", "graph_add_plot", "graph_style",
+                        "graph_export", "graph_plots", "graph_inspect",
+                        "legend_set", "heatmap", "fit_linear", "graph_merge",
+                        "placeholder_panel", "page_delete", "labtalk"}
+            missing = expected - set(names)
+            assert not missing, "tools missing from registration: %s" % missing
 
             res = await session.call_tool("origin_status", {})
             print("STATUS:", res.content[0].text[:200])

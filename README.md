@@ -27,7 +27,7 @@ inside the Parallels VM — data in, four E–V curves, 600 dpi export, editable
 
 ---
 
-Built and battle-tested for computational materials science workflows (MLIP parity, EOS, phonons, RDF/MSD, strain–stress, NEB, GCMC isotherms, PXRD, band/DOS…) — see [examples/](examples/) for a complete worked example.
+Built for computational simulation peers of every flavor — not tied to one method or field: first-principles / MLIP workflows (parity, EOS, phonons, RDF/MSD, strain–stress, NEB, GCMC isotherms, PXRD, band/DOS), molecular dynamics and spectroscopy (waterfall-stacked spectra), chemical kinetics (error-bar curves, Arrhenius fits via `fit_linear`), statistical sampling (histogram/box), 2-D parameter scans (contour/heatmap via `heatmap`)… if the deliverable is a journal-grade figure, the tools are general — see [examples/](examples/) for a complete worked example.
 
 ---
 
@@ -207,15 +207,20 @@ The host server reads `ORIGIN_VM_URL` (default `http://10.211.55.3:8765`) and `O
 | Tool | Purpose |
 |---|---|
 | `origin_status` | Origin version/build, active window, installed builds, recent dialogs |
-| `project_new` / `project_open` / `project_save` | project lifecycle (`.opju`); `project_open` uses the native arg-launch pathway (macOS paths are mapped to the VM automatically) |
+| `project_new` / `project_open` / `project_save` | project lifecycle (`.opju`); `project_open` uses the native arg-launch pathway, **verifies the requested file actually opened** (session-restore races are retried), and returns `{"status": "opening"}` if still in progress — poll by calling again (macOS paths are mapped to the VM automatically) |
 | `project_inventory` | list worksheet books + graph pages |
 | `data_load` | create a worksheet from a 2-D array (PutWorksheet path) |
-| `data_from_file` | import CSV/TXT/XLSX with row-complete polling |
+| `data_from_file` | import CSV/TXT (whitespace-delimited `.dat` works too) with row-complete polling; **rejects ragged CSVs** (misaligned columns silently render blank plots); warns on mixed text/numeric columns and on quoted embedded newlines (impasc truncates them) |
 | `worksheet_read` | read data back for verification |
-| `graph_create` | plot columns; `plot_type` line/scatter/linesym/column/area; `colors` NPG palette |
-| `graph_add_plot` | append a curve to an existing page |
+| `worksheet_stats` | per-column n/numeric/text/min/max/mean via COM (safe on damaged projects; LabTalk `stat` can crash Origin) |
+| `graph_create` | plot columns; `plot_type` line/scatter/linesym/column/area/histogram/box/waterfall/bar/stackarea/stackbar; `errcol` adds Y error bars; `colors` NPG palette; `width` in pt |
+| `graph_add_plot` | append a curve to an existing page (`errcol` supported) |
+| `heatmap` | 2-D field plot: contour/heatmap — from a 2-D grid array directly, or from scan_x/scan_y/value triad columns of a worksheet (the common 2-D parameter-scan output) |
+| `fit_linear` | closed-form linear regression (returns slope/intercept/r²/n; `x_from`/`x_to` restrict the range, e.g. Arrhenius branch); `draw_to` appends the fit line to an existing graph (>=5-row padded book — 2-row books never render after save/reopen) |
 | `graph_style` | axis titles, ranges, legend — every setting is **verified by LabTalk readback** |
-| `graph_export` | PNG inline (agent sees it) + pdf/tif; **default 600 dpi** |
+| `graph_export` | PNG inline (agent sees it) + pdf/tif; **default 600 dpi**; result includes a **`blank_check`** verdict (quadrant-spread pixel test that flags graphs saved without renderable plots) |
+| `graph_plots` | list a graph's dataplots (index + dataset name) — verify plots exist after create/append/save+reopen |
+| `legend_set` | rebuild a legend via the regeneration channel (full swatches): column labels, 1/2-column pairing (`\\l(n) %(n)` auto-labels), extra text rows (style keys), position in axis data units |
 | `graph_inspect` | deterministic readback of axes/titles/legend |
 | `graph_merge`, `placeholder_panel`, `page_delete` | composites and housekeeping |
 | `labtalk` | escape hatch with `read` map for verified readbacks |
@@ -290,7 +295,7 @@ any of them silently produces empty or unstyled files:
 - Per-curve coloring of **appended** plots is unreliable on some builds (first plot always colors correctly); the full-numeric `data_load` pathway colors correctly.
 - Pages living inside sub-folders may not be addressable by short name (`Graph7` under `/Folder1/`) — keep plots at project root.
 - LabTalk dialogs hang COM forever; the watchdog closes them but avoid dialog-producing commands (`type -n`, interactive X-Functions).
-- `data_from_file` imports CSV/TXT only (`impasc`); XLSX is not supported despite the tool docstring.
+- `data_from_file` imports ASCII only (`impasc`): CSV/TXT/whitespace-delimited `.dat`. XLSX and other binary formats need a pre-conversion step.
 - `merge_graph` is unreliable for >4 pages and cannot be activated
   against a chosen page from here; prefer exporting single panels and
   assembling composites in Origin interactively.
@@ -302,7 +307,7 @@ guest/    VM-side bridge: origin_api.py (stdlib HTTP + pywin32), install.ps1
 host/     MCP server (origin_mcp_server.py) + origin_vm.py helper (doctor/up/deploy)
 examples/ synthetic demo data + EOS demo driver (make_demo_data.py, plot_demo.py)
 skill/    origin-plot agent skill (usage workflow + MLIP figure recipes)
-tests/    MCP stdio end-to-end test
+tests/    MCP stdio end-to-end test, offline unit tests, 18-case robustness suite
 docs/     phase0 feasibility report, SETUP manual, per-client configs
 ```
 

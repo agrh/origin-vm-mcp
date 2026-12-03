@@ -20,15 +20,21 @@ visual verification.
 
 1. **Status**: `origin_status` — check build/running; if unreachable run
    `<repo>/.venv/bin/python <repo>/host/origin_vm.py doctor`
-2. **Data**: in-memory arrays -> `data_load`; CSV/TXT/XLSX -> `data_from_file`
-3. **Plot**: `graph_create(book, ycols, plot_type, colors)` — returns page name
-4. **Style**: `graph_style(x_title, y_title, x_from, x_to, legend_text)` —
+2. **Data**: in-memory arrays -> `data_load`; CSV/TXT/whitespace `.dat` ->
+   `data_from_file` (ragged files are rejected; warnings need attention)
+3. **Plot**: `graph_create(book, ycols, plot_type, colors, errcol)` — returns
+   page name. `plot_type`: line/scatter/linesym/column/area/histogram/box/
+   waterfall/bar/stackarea/stackbar; `errcol` adds Y error bars
+4. **Special plots**: 2-D fields -> `heatmap` (2-D grid array, or x/y/z triad
+   columns; style contour|heatmap); legends with swatches -> `legend_set`;
+   verified linear regression -> `fit_linear` (optionally `draw_to` a graph)
+5. **Style**: `graph_style(x_title, y_title, x_from, x_to, legend_text)` —
    every setting is verified by LabTalk readback; **readback mismatch = not
    applied, retry or change method**
-5. **Export**: `graph_export(fmt=png|pdf|tif)` — PNG returns inline, **always
-   look at it before delivering**
-6. **Recheck**: `graph_inspect` for deterministic axis/legend verification
-7. **Deliver**: `project_save(<path>.opju)` + tell the user where the file is
+6. **Export**: `graph_export(fmt=png|pdf|tif)` — PNG returns inline, **always
+   look at it before delivering** (check the `blank_check` verdict)
+7. **Recheck**: `graph_inspect` for deterministic axis/legend verification
+8. **Deliver**: `project_save(<path>.opju)` + tell the user where the file is
 
 ## Colors: user has the final say
 
@@ -38,6 +44,12 @@ user names colors, pass them via `colors=`/`color=` (palette names, indices or
 `[r,g,b]`); otherwise default to NPG. Exports default to 600 dpi PNG.
 
 ## Figure recipes (MLIP / simulation) -> references/recipes-mlip.md
+
+The same tools cover any computational-simulation field: kinetics error-bar
+curves + `fit_linear` (Arrhenius), waterfall-stacked spectra, histogram/box
+for sampled distributions, `heatmap` for 2-D parameter scans. Worked recipes:
+`examples/plot_demo.py` (`kinetics`, `arrhenius`, `spectra`, `sampling`,
+`scan2d`).
 
 Infer column semantics from names/units (e.g. `temperature_C` -> "Temperature
 (°C)"); ask when ambiguous. **Never fabricate data, errors or fit results.**

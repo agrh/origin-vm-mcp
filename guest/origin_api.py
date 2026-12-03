@@ -69,8 +69,12 @@ elif ORIGINS:
 else:
     ORIGIN_EXE = None
 
+# Plot type IDs (OriginLab "Plot Type IDs" table, verified live on 2026:
+# 219 renders real binned histograms, 210 the native waterfall, 208/209 are
+# NOT histogram/waterfall -- 208 is the XYAM vector plot).
 PLOT_CODES = {"line": 200, "scatter": 201, "linesym": 202, "column": 203,
-              "area": 204, "waterfall": 208, "histogram": 209}
+              "area": 204, "box": 206, "waterfall": 210, "bar": 215,
+              "stackarea": 214, "stackbar": 216, "histogram": 219}
 
 STATE = {
     "token": None,
@@ -227,14 +231,14 @@ _pids_cache = {"t": 0.0, "pids": set()}
 _PIDS_TTL = 3.0          # seconds -- tasklist is expensive; never flood it
 
 
-def _origin_family_pids():
+def _origin_family_pids(force=False):
     """PIDs of all Origin-family processes (cached, TTL 3 s).
 
     NOTE: tasklist may report the image as the 8.3 short name (ORIGIN~1.EXE)
     depending on how the process was started, so match loose prefixes.
     """
     now = time.time()
-    if now - _pids_cache["t"] < _PIDS_TTL:
+    if not force and now - _pids_cache["t"] < _PIDS_TTL:
         return _pids_cache["pids"]
     try:
         tl = subprocess.run(["tasklist", "/FO", "CSV"], capture_output=True,
@@ -257,12 +261,28 @@ def _origin_family_pids():
     return pids
 
 
-def kill_origin_family():
-    pids = _origin_family_pids()
-    for pid in pids:
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                       capture_output=True)
-    return len(pids)
+def kill_origin_family(timeout_s=25):
+    """Kill every Origin-family process and WAIT for real exit.
+
+    taskkill returns SUCCESS while the process is still tearing down (COM
+    cleanup takes seconds); relaunching before actual exit stacks Origin
+    instances (3 concurrent Origin64.exe observed 2026-12-03), so poll the
+    process table until it is genuinely empty. Returns True only when the
+    table is really empty (False on timeout with processes still alive)."""
+    subprocess.run(["taskkill", "/F", "/IM", "Origin95_64.exe"],
+                   capture_output=True)
+    subprocess.run(["taskkill", "/F", "/IM", "Origin64.exe"],
+                   capture_output=True)
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        pids = _origin_family_pids(force=True)
+        if not pids:
+            return True
+        for pid in pids:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           capture_output=True)
+        time.sleep(1.5)
+    return False
 
 
 def _origin_pid():
@@ -401,63 +421,223 @@ def op_project_new(params):
     return _run(work, timeout=280)
 
 
-def op_project_open(params):
-    """Open a project file by native shell launch.
+def _norm_token(s):
+    """Normalize a file/window name for matching: alnum only, lowercased."""
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
-    On this Origin 2018 build every project-level replacement (app.Load,
-    doc -o, doc -n) deadlocks while a COM client is attached (probes
-    load/load2/load3 + e2e). The only reliable path: fully exit Origin,
-    launch the file via shell association (double-click equivalent, no COM
-    attached during load), then reconnect. NOTE: this restarts Origin --
-    unsaved work in the running instance is lost.
+
+def _origin_window_titles():
+    """Titles of all visible top-level windows of Origin-family processes.
+    The MDI frame title contains the open project's file name once loaded.
+    Force-refreshes the PID cache: the caller just restarted Origin, and a
+    stale cache (old PID set) would filter away the NEW process's windows."""
+    import win32gui
+    import win32process
+    pids = _origin_family_pids(force=True)
+    titles = []
+
+    def cb(h, _):
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(h)
+            if pid in pids and win32gui.IsWindowVisible(h):
+                t = win32gui.GetWindowText(h)
+                if t:
+                    titles.append(t)
+        except Exception:
+            pass
+    try:
+        win32gui.EnumWindows(cb, None)
+    except Exception:
+        pass
+    return titles
+
+
+def _basename_any(p):
+    """Basename that works for BOTH separators on any OS (host unit tests
+    run on POSIX where os.path.basename keeps 'C:\\dir\\name' intact)."""
+    return os.path.basename((p or "").replace("\\", "/"))
+
+
+def _open_matches(path, inv, local_path=None):
+    """Verify the requested project really opened. Origin's session restore
+    can swap in a DIFFERENT file after our argv launch (observed: asked
+    fig5a_easy, got fig5a_intermediate), so the result is checked against
+    the file stem: any workbook short name, or the MDI frame title.
+    The launcher opens a timestamped LOCAL COPY (local_path), so the frame
+    title carries THAT name ("alpha_004045.opju - C:\\OriginProjects\\ -");
+    match it as well as the original. Title matching compares
+    '-'-separated title SEGMENTS by equality/suffix -- a bare substring
+    check would "verify" fig5a against a fig5a_easy window."""
+    stem = _norm_token(os.path.splitext(_basename_any(path))[0])
+    if not stem:
+        return False, "empty stem"
+    fnames = {_norm_token(_basename_any(path))}   # stem + extension(s)
+    if local_path:
+        fnames.add(_norm_token(_basename_any(local_path)))
+    for b in inv.get("books", []):
+        if _norm_token(b) == stem:
+            return True, "book:%s" % b
+    titles = _origin_window_titles()
+    seg_norms = []
+    for t in titles:
+        for seg in re.split(r"[-\u2013\u2014]", t):
+            norm = _norm_token(seg)
+            if norm:
+                seg_norms.append(norm)
+            if norm and (norm in fnames or norm == stem
+                         or any(norm.endswith(f) for f in fnames)):
+                return True, "title:%s" % t[:60]
+    return False, ("no workbook/title matches stem '%s' (fnames=%r, "
+                   "books=%r, seg_norms=%r)"
+                   % (stem, sorted(fnames), (inv.get("books") or [])[:5],
+                      seg_norms[:8]))
+
+
+def _wait_active(timeout_s):
+    """Poll COM until %H is non-empty (Origin started and a window exists)."""
+    def w_active(eng):
+        return str(eng.app.LTStr("%H"))
+    deadline = time.time() + timeout_s
+    active = ""
+    while time.time() < deadline:
+        time.sleep(3)
+        try:
+            active = ENGINE.call(w_active, timeout=20)
+            if active:
+                break
+        except Exception:
+            continue
+    return active
+
+
+def _open_project_blocking(path, progress=lambda stage: None):
+    """Kill Origin, relaunch it with `path` as argv, and VERIFY the open.
+    Retries up to 3 times: session restore may win the startup race and
+    leave a different project open; verification catches it and reopens.
+    NOTE: restarts Origin -- unsaved work in the running instance is lost.
     """
+    import shutil
+    last_reason = ""
+    for attempt in (1, 2, 3):
+        progress("attempt%d_killing" % attempt)
+        kill_origin_family()   # both image names + 8.3 short-name stragglers
+        time.sleep(3)
+        ENGINE.app = None      # cached COM object is now dead
+        os.makedirs(ORIGIN_PROJECTS, exist_ok=True)
+        # unique name: a previous Origin may still hold the old copy locked
+        stem, ext = os.path.splitext(os.path.basename(path))
+        local_path = os.path.join(
+            ORIGIN_PROJECTS, "%s_%s%s" % (stem, time.strftime("%H%M%S"),
+                                          ext or ".opju"))
+        shutil.copyfile(path, local_path)
+        ENGINE.allow_autolaunch = False   # bare Popen in ensure() would race
+        try:
+            progress("attempt%d_launching" % attempt)
+            # Launch 1: Origin starts; a session-restore may replace the arg
+            # project shortly after startup (observed on this build).
+            subprocess.Popen([ORIGIN_EXE, local_path])
+            active = _wait_active(75)
+            progress("attempt%d_forwarding" % attempt)
+            if active:
+                # Launch 2: forward the file to the now-running instance.
+                # Session restore only runs at startup, so this open STICKS.
+                subprocess.Popen([ORIGIN_EXE, local_path])
+                active = _wait_active(30) or active
+            progress("attempt%d_verifying" % attempt)
+            # the frame title and MDI children can lag the COM %H by several
+            # seconds after startup: poll the match a few times before
+            # declaring this attempt failed
+            data = {}
+            for _vt in range(4):
+                inv = op_project_inventory({})
+                data = inv.get("data", inv)
+                ok, why = _open_matches(path, data, local_path)
+                last_reason = why
+                if ok:
+                    break
+                time.sleep(5)
+            if ok:
+                return {"active_window": active, "source": path,
+                        "local_path": local_path, "verified": True,
+                        "verify_by": why, "attempt": attempt,
+                        "inventory": data}
+        finally:
+            ENGINE.allow_autolaunch = True
+    inv = op_project_inventory({})
+    return {"active_window": "", "source": path, "verified": False,
+            "verify_fail_reason": last_reason,
+            "inventory": inv.get("data", inv)}
+
+
+_OPEN_JOB = {"lock": threading.Lock(), "state": None}
+
+
+def op_project_open(params):
+    """Blocking open + verify (used by scripts with long HTTP timeouts).
+    NOTE: returns the standard {"ok", "data"} envelope even though it does
+    not run via _run (the blocking open manages its own ENGINE access)."""
     path = to_guest_path(params["path"])
     if not os.path.exists(path):
         raise FileNotFoundError("guest path not found: %s" % path)
-    local = ORIGIN_PROJECTS
-    os.makedirs(local, exist_ok=True)
-    # unique name: a previous Origin may still hold the old copy locked
-    stem, ext = os.path.splitext(os.path.basename(path))
-    local_path = os.path.join(
-        local, "%s_%s%s" % (stem, time.strftime("%H%M%S"), ext or ".opju"))
-    import shutil
-    shutil.copyfile(path, local_path)
+    t0 = time.time()
+    res = _open_project_blocking(path)
+    return {"ok": True, "elapsed_s": round(time.time() - t0, 2),
+            "data": res}
 
-    subprocess.run(["taskkill", "/F", "/IM", "Origin95_64.exe"],
-                   capture_output=True)
-    kill_origin_family()      # 8.3 short-name instances evade /IM matching
-    time.sleep(4)
-    ENGINE.app = None                     # cached COM object is now dead
-    # Launch Origin WITH the file as argv (probe_argopen verified: loads the
-    # project deterministically; shell `start` association is unreliable).
-    ENGINE.allow_autolaunch = False       # bare Popen in ensure() would race
-    try:
-        # Launch 1: Origin starts; a session-restore may replace the arg
-        # project shortly after startup (observed on this build).
-        subprocess.Popen([ORIGIN_EXE, local_path])
-        time.sleep(50)
-        # Launch 2: forward the file to the now-running instance. Session
-        # restore only runs at startup, so this open STICKS (verified).
-        subprocess.Popen([ORIGIN_EXE, local_path])
-        time.sleep(8)
 
-        def w_active(eng):
-            return str(eng.app.LTStr("%H"))
-        active = ""
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            time.sleep(4)
-            try:
-                active = ENGINE.call(w_active, timeout=25)
-                if active:
-                    break
-            except Exception:
-                continue
-    finally:
-        ENGINE.allow_autolaunch = True
-    inv = op_project_inventory({})
-    return {"active_window": active, "source": path,
-            "local_path": local_path, "inventory": inv.get("data", {})}
+def op_project_open_begin(params):
+    """Kick off project_open in a background thread; poll via
+    project_open_status. Idempotent for the same in-flight path.
+    The worker threads capture their OWN job dict and only write to it while
+    it is still the current slot -- a second begin for a different path
+    replaces the slot, and the stale thread's completion must not pollute
+    the new job's poll results."""
+    path = to_guest_path(params["path"])
+    if not os.path.exists(path):
+        raise FileNotFoundError("guest path not found: %s" % path)
+    with _OPEN_JOB["lock"]:
+        st = _OPEN_JOB["state"]
+        if (st and st.get("path") == path
+                and st.get("stage") not in ("done", "failed")):
+            return {"ok": True, "data": {"status": "already_running",
+                                         "stage": st.get("stage"),
+                                         "started_at": st.get("started_at")}}
+        job = {"path": path, "stage": "queued",
+               "started_at": time.strftime("%H:%M:%S")}
+        _OPEN_JOB["state"] = job
+
+    def progress(stage):
+        with _OPEN_JOB["lock"]:
+            if _OPEN_JOB["state"] is job:
+                job["stage"] = stage
+
+    def run():
+        try:
+            res = _open_project_blocking(path, progress)
+            with _OPEN_JOB["lock"]:
+                if _OPEN_JOB["state"] is job:
+                    job.update(
+                        {"stage": "done" if res.get("verified") else "failed",
+                         "result": res})
+        except Exception as e:   # noqa: BLE001
+            with _OPEN_JOB["lock"]:
+                if _OPEN_JOB["state"] is job:
+                    job.update({"stage": "failed", "error": str(e)[:300]})
+    threading.Thread(target=run, daemon=True).start()
+    return {"ok": True, "data": {"status": "started", "path": path}}
+
+
+def op_project_open_status(params):
+    with _OPEN_JOB["lock"]:
+        st = dict(_OPEN_JOB["state"]) if _OPEN_JOB["state"] else None
+    if not st:
+        return {"ok": True, "data": {"status": "idle"}}
+    out = {"status": st.get("stage"), "path": st.get("path"),
+           "started_at": st.get("started_at")}
+    if st.get("stage") in ("done", "failed"):
+        out["result"] = st.get("result")
+        out["error"] = st.get("error")
+    return {"ok": True, "data": out}
 
 
 def op_project_save(params):
@@ -509,13 +689,113 @@ def op_data_load(params):
     return _run(work)
 
 
+def _validate_csv(src):
+    """Pre-import sanity check. Ragged rows import as misaligned columns and
+    mixed text/numeric Y columns import as (mostly text) -> flat/blank plots
+    -- the silent fig1e failure of 2026-12-03 (staging CSV had rows of 3-5
+    fields under a 2-column header). Returns (errors, warnings, stats)."""
+    import csv as _csv
+    import io as _io
+    errors, warnings = [], []
+    arities = {}       # {n_fields: n_rows}
+    col_num, col_text = {}, {}
+    with open(src, "r", encoding="utf-8-sig", errors="replace",
+              newline="") as f:
+        lines = f.readlines()
+    # strip comment lines (impasc tolerates them; validation should too)
+    lines = [ln for ln in lines if not ln.lstrip().startswith("#")]
+    n_phys = sum(1 for ln in lines if ln.strip())   # physical data lines
+    sample = "".join(lines[:200])
+    # whitespace-separated .dat files (the common MD/XRD flavor) must be
+    # parsed as such: a comma-dialect read collapses every row to one
+    # field and can false-positive the ragged check (Mn_interface_distance
+    # 2026-12-03). Only use a CSV dialect when a real delimiter exists.
+    if any(d in sample for d in ",;\t"):
+        try:
+            dialect = _csv.Sniffer().sniff(sample, delimiters=",;\t")
+        except Exception:
+            dialect = _csv.excel
+        # csv.reader over the WHOLE text (not per line): RFC4180 allows
+        # quoted fields with embedded newlines, and a per-line reader would
+        # split those records into fake rows -> false "ragged" rejection.
+        rows_iter = _csv.reader(_io.StringIO("".join(lines)), dialect)
+        dialect_mode = True
+    else:
+        rows_iter = (ln.split() for ln in lines)
+        dialect_mode = False
+    recs = []
+    for row in rows_iter:
+        if not any(str(v).strip() for v in row if v is not None):
+            continue
+        recs.append(row)
+        if len(recs) >= 500000:
+            break
+    n_recs = len(recs)
+    # header heuristic: a first record containing ANY text cell is a header
+    # row; counting it would false-positive "mixed text/numeric" on every
+    # titled numeric CSV. Data records start after it.
+    data_start = 0
+    if recs:
+        def _isnum(v):
+            try:
+                float(v)
+                return True
+            except ValueError:
+                return False
+        first = [str(v or "").strip() for v in recs[0]]
+        if any(v and not _isnum(v) for v in first):
+            data_start = 1
+    for row in recs[data_start:]:
+        n = len(row)
+        arities[n] = arities.get(n, 0) + 1
+        for i, v in enumerate(row):
+            v = (v or "").strip()
+            if not v:
+                continue
+            try:
+                float(v)
+                col_num[i] = col_num.get(i, 0) + 1
+            except ValueError:
+                col_text[i] = col_text.get(i, 0) + 1
+    if len(arities) > 1:
+        errors.append("ragged rows (fields per row: %s)"
+                      % json.dumps(arities))
+    mixed = []
+    for i in sorted(set(col_num) | set(col_text)):
+        n_num, n_txt = col_num.get(i, 0), col_text.get(i, 0)
+        if n_num and n_txt:
+            mixed.append("col%d: %d num / %d text" % (i + 1, n_num, n_txt))
+    if mixed:
+        warnings.append(
+            "mixed text/numeric columns (import as text -> flat plots): %s"
+            % "; ".join(mixed))
+    if dialect_mode and n_recs < n_phys:
+        # RFC4180-correct input that Origin's impasc CANNOT import: it
+        # terminates records at the first physical line (verified 2026-12-04:
+        # a quoted "a\nb" note field truncated the import to 1 row).
+        warnings.append(
+            "quoted fields contain newlines (RFC4180); Origin's impasc "
+            "truncates such records at the physical line -- re-export with "
+            "one record per line (%d records vs %d physical lines)"
+            % (n_recs, n_phys))
+    return errors, warnings, {"rows_scanned": n_recs, "arities": arities}
+
+
 def op_data_from_file(params):
     src = to_guest_path(params["path"])
     expect_rows = int(params.get("expect_rows", 0))
+    validate = bool(params.get("validate", True))
 
     def work(eng):
         if not os.path.exists(src):
             raise FileNotFoundError("guest path not found: %s" % src)
+        errors, warnings, stats = _validate_csv(src) if validate else \
+            ([], [], {"rows_scanned": None})
+        if errors:
+            raise ValueError(
+                "CSV pre-import validation FAILED (fix the file, or pass "
+                "validate=false to force): %s | stats=%s"
+                % ("; ".join(errors), json.dumps(stats)))
         eng.app.Execute("win -t data;")
         book = str(eng.app.LTStr("%H"))
         eng.app.Execute('impasc fname:="%s";' % src)
@@ -546,6 +826,7 @@ def op_data_from_file(params):
             time.sleep(0.8)
         return {"book": book_final, "src": src, "ready": ready,
                 "rows_seen": nrows if 'nrows' in dir() else 0,
+                "validation": {"warnings": warnings, **stats},
                 "host_path": to_host_path(src)}
     return _run(work)
 
@@ -562,6 +843,126 @@ def op_worksheet_read(params):
         data = eng.app.GetWorksheet(book, r1, c1, r2, c2)
         return {"book": book, "rows": len(data) if data else 0,
                 "data": [list(r) for r in (data or [])][:5000]}
+    return _run(work)
+
+
+def op_worksheet_stats(params):
+    """Column-level stats (n, numeric vs text, min/max/mean) computed in
+    pure Python over COM GetWorksheet. Deliberately NOT LabTalk `stat`:
+    stat traverses sheet/plot internals and hard-crashes Origin on damaged
+    projects (2026-12-03, the blank fig5a opju files); GetWorksheet is a
+    safe cell copy."""
+    book = params["book"]
+
+    def work(eng):
+        ws = eng.app.FindWorksheet(book)
+        if ws is None:
+            raise RuntimeError("worksheet not found: %s" % book)
+        max_rows = int(params.get("max_rows", 200000))
+        data = eng.app.GetWorksheet(book, 0, 0, max_rows - 1, 10 ** 6)
+        if not data:
+            return {"book": book, "rows": 0, "ncols": 0, "columns": []}
+        ncols = max(len(r) for r in data)
+        cols = [{"col": i + 1, "n": 0, "n_numeric": 0, "n_text": 0,
+                 "min": None, "max": None, "sum": 0.0} for i in range(ncols)]
+        for r in data:
+            for i, v in enumerate(r):
+                c = cols[i]
+                if v is None or v == "":
+                    continue
+                c["n"] += 1
+                if isinstance(v, (int, float)):
+                    fv = float(v)
+                    c["n_numeric"] += 1
+                    c["sum"] += fv
+                    if c["min"] is None or fv < c["min"]:
+                        c["min"] = fv
+                    if c["max"] is None or fv > c["max"]:
+                        c["max"] = fv
+                else:
+                    c["n_text"] += 1
+        for c in cols:
+            total = c.pop("sum")
+            c["mean"] = (round(total / c["n_numeric"], 6)
+                         if c["n_numeric"] else None)
+        return {"book": book, "rows": len(data), "ncols": ncols,
+                "columns": cols}
+    return _run(work)
+
+
+def _active_layer_nplots(eng, cap=300):
+    """Number of dataplots in the ACTIVE layer, via the `layer.plotN.name$`
+    readback (verified safe even on damaged pages; do NOT read row-range or
+    linewidth properties -- those crash Origin on damaged projects)."""
+    n = 0
+    for pi in range(1, cap + 1):
+        try:
+            nm = str(eng.app.LTStr("layer.plot%d.name$" % pi))
+        except Exception:
+            break
+        if not nm or nm in ("0", "None", "--"):
+            break
+        n = pi
+    return n
+
+
+def _style_dataset(eng, ds, rgb, width):
+    """Apply line/symbol color + fill + data width to ONE dataset via
+    explicit `set <book>_<col>` commands (persists with the project, unlike
+    live-only `layer.plotN.*` styling). Returns the commands actually sent;
+    empty list when there is nothing to apply."""
+    if not ds or ds in ("0", ""):
+        return []
+    cmds = []
+    if rgb:
+        cmds.append("set %s -c color(%d,%d,%d); "
+                    "set %s -cf color(%d,%d,%d);"
+                    % (ds, rgb[0], rgb[1], rgb[2],
+                       ds, rgb[0], rgb[1], rgb[2]))
+    if width:
+        cmds.append("set %s -w %g;" % (ds, float(width)))
+    for c in cmds:
+        eng.app.Execute(c)
+    return cmds
+
+
+def op_graph_plots(params):
+    """List the dataplots of a graph page's ACTIVE layer via the
+    `layer.plotN.name$` readback (verified safe even on damaged pages;
+    do NOT read row-range/linewidth properties here -- they crash Origin
+    on damaged projects). Build scripts assert on plot count before save."""
+    graph = params.get("graph")
+
+    def work(eng):
+        if graph:
+            eng.app.Execute("win -a %s;" % graph)
+        gname = str(eng.app.LTStr("%H"))
+        max_plots = int(params.get("max_plots", 300))
+        with_color = bool(params.get("with_color", False))
+        plots = []
+        for pi in range(1, max_plots + 1):
+            try:
+                nm = str(eng.app.LTStr("layer.plot%d.name$" % pi))
+            except Exception:
+                break
+            if not nm or nm in ("0", "None", "--"):
+                break
+            entry = {"index": pi, "name": nm}
+            if with_color:
+                try:
+                    entry["color"] = eng.app.LTVar(
+                        "layer.plot%d.color" % pi)
+                except Exception:
+                    pass
+            plots.append(entry)
+        nlayers = None
+        try:
+            eng.app.Execute("double __gpN = page.nlayers;")
+            nlayers = int(float(eng.app.LTVar("__gpN")))
+        except Exception:
+            pass
+        return {"graph": gname, "nlayers": nlayers, "nplots": len(plots),
+                "plots": plots}
     return _run(work)
 
 
@@ -583,18 +984,46 @@ def _curve_color_cmd(color, ws_name=None, ycol=None):
             .format(ds, rgb[0], rgb[1], rgb[2]))
 
 
+def _read_active_dataset(eng, tries=4, wait=0.8):
+    """Dataset short name (%C) of the most recent plotxy. The readback lags
+    the async plotxy by up to a few seconds, so poll; returns "" if never
+    seen (callers must treat styling as optional)."""
+    for _ in range(max(1, tries)):
+        time.sleep(wait)
+        try:
+            ds = str(eng.app.LTStr("%C"))
+        except Exception:
+            ds = ""
+        if ds and ds not in ("0", ""):
+            return ds
+    return ""
+
+
 def op_graph_create(params):
     book = params["book"]
     ycols = params.get("ycols", [2])
     xcol = params.get("xcol", 1)
     ptype = params.get("plot_type", "scatter")
     colors = params.get("colors")              # list per ycol or single spec
+    width = params.get("width", 2)             # data line width in pt
+    errcol = params.get("errcol")              # Y-error column (1-based) or None
 
     def work(eng):
         ws = eng.app.FindWorksheet(book)
         if ws is None:
             raise RuntimeError("worksheet not found: %s" % book)
         ws.Activate()
+        if errcol:
+            # Y-Error designation (type 5): documented idiom for the
+            # 3-element iy range; harmless if already set.
+            eng.app.Execute("wks.col%d.type = 5;" % int(errcol))
+        # iy range: 3-element (x, y, err) attaches the error bars to the
+        # curve (verified on 2026: legend stays 1 entry, the error dataset
+        # appears as an extra dataplot).
+        if errcol:
+            rng = "(%d,%d,%d)" % (xcol, ycols[0], int(errcol))
+        else:
+            rng = None
         graphs = []
         code = PLOT_CODES.get(ptype, 201)
         if colors and len(ycols) > 1:
@@ -604,51 +1033,47 @@ def op_graph_create(params):
             # is the path that honors the caller's colors.
             specs = colors if isinstance(colors, list) else [colors] * len(ycols)
             for i, y in enumerate(ycols):
+                iy = ("(%d,%d,%d)" % (xcol, y, int(errcol))) if errcol \
+                    else "(%d,%d)" % (xcol, y)
                 if i == 0:
-                    eng.app.Execute("plotxy iy:=(%d,%d) plot:=%d;"
-                                    % (xcol, y, code))
-                    time.sleep(0.6)
+                    eng.app.Execute("plotxy iy:=%s plot:=%d;" % (iy, code))
                     graphs.append({"graph": str(eng.app.LTStr("%H")),
                                    "plot_code": code, "group": False})
                 else:
                     g = graphs[0]["graph"]
                     eng.app.Execute(
-                        "plotxy iy:=(%d,%d) plot:=%d ogl:=[%s]1!;"
-                        % (xcol, y, code, g))
-                    time.sleep(0.6)
-                ds = str(eng.app.LTStr("%C"))
+                        "plotxy iy:=%s plot:=%d ogl:=[%s]1!;"
+                        % (iy, code, g))
+                ds = _read_active_dataset(eng)
                 rgb = _color_rgb(specs[i] if i < len(specs) else None)
-                if ds and ds not in ("0", "") and rgb:
-                    eng.app.Execute("set %s -c color(%d,%d,%d); "
-                                    "set %s -cf color(%d,%d,%d);"
-                                    % (ds, rgb[0], rgb[1], rgb[2],
-                                       ds, rgb[0], rgb[1], rgb[2]))
+                _style_dataset(eng, ds, rgb, width)
             if graphs:
                 eng.app.Execute("win -a %s;" % graphs[0]["graph"])
         elif len(ycols) > 1:
             # GROUP plot: one plotxy call draws all curves and Origin's
             # built-in color list cycles automatically (the only reliable
             # multi-curve coloring path over COM on 2021+/2026 when no
-            # explicit colors are requested).
-            pairs = ",".join("(%d,%d)" % (xcol, y) for y in ycols)
+            # explicit colors are requested). NOTE: the group also masks
+            # per-plot `set -w`, so `width` cannot be honored here (the
+            # group keeps the template line width).
+            if errcol:
+                pairs = ",".join("(%d,%d,%d)" % (xcol, y, int(errcol))
+                                 for y in ycols)
+            else:
+                pairs = ",".join("(%d,%d)" % (xcol, y) for y in ycols)
             rc = eng.app.Execute("plotxy iy:=((%s)) plot:=%d;" % (pairs, code))
             graphs.append({"graph": str(eng.app.LTStr("%H")),
                            "plot_code": code, "group": True,
                            "rc": bool(rc)})
         else:
-            y = ycols[0]
-            rc = eng.app.Execute("plotxy iy:=(%d,%d) plot:=%d;"
-                                 % (xcol, y, code))
-            time.sleep(0.6)   # async: %C/set need the plot to exist
-            ds = str(eng.app.LTStr("%C"))
+            iy = rng or ("(%d,%d)" % (xcol, ycols[0]))
+            rc = eng.app.Execute("plotxy iy:=%s plot:=%d;" % (iy, code))
+            ds = _read_active_dataset(eng)
             rgb = _color_rgb(colors[0] if isinstance(colors, list) else colors)
-            if ds and ds not in ("0", "") and rgb:
-                eng.app.Execute("set %s -c color(%d,%d,%d); "
-                                "set %s -cf color(%d,%d,%d);"
-                                % (ds, rgb[0], rgb[1], rgb[2],
-                                   ds, rgb[0], rgb[1], rgb[2]))
+            sent = _style_dataset(eng, ds, rgb, width)
             graphs.append({"graph": str(eng.app.LTStr("%H")),
-                           "plot_code": code})
+                           "plot_code": code,
+                           "dataset": ds, "styled": sent})
         return {"graphs": graphs, "plot_type_requested": ptype}
     return _run(work)
 
@@ -666,6 +1091,8 @@ def op_graph_add_plot(params):
     xcol = params.get("xcol", 1)
     ptype = params.get("plot_type", "scatter")
     color = params.get("color")
+    width = params.get("width", 2)             # data line width in pt
+    errcol = params.get("errcol")              # Y-error column (1-based) or None
 
     def work(eng):
         ws = eng.app.FindWorksheet(book)
@@ -675,21 +1102,21 @@ def op_graph_add_plot(params):
         # on 2021+ for impasc-created books, and plotxy then reads whatever
         # sheet is active -> flat/garbage curves (validated on 2026).
         ws.Activate()
+        if errcol:
+            eng.app.Execute("wks.col%d.type = 5;" % int(errcol))
         code = PLOT_CODES.get(ptype, 201)
-        rc = eng.app.Execute("plotxy iy:=(%d,%d) plot:=%d ogl:=[%s]1!;"
-                             % (xcol, ycol, code, graph))
-        time.sleep(0.6)         # plotxy is async: color cmd needs the plot to exist
-        ds = str(eng.app.LTStr("%C"))          # ACTIVE dataset name of new plot
+        iy = ("(%d,%d,%d)" % (xcol, ycol, int(errcol))) if errcol \
+            else "(%d,%d)" % (xcol, ycol)
+        rc = eng.app.Execute("plotxy iy:=%s plot:=%d ogl:=[%s]1!;"
+                             % (iy, code, graph))
+        ds = _read_active_dataset(eng)     # ACTIVE dataset name of new plot
         rgb = _color_rgb(color)
-        if ds and ds != "0" and rgb:
-            eng.app.Execute("set %s -c color(%d,%d,%d); "
-                            "set %s -cf color(%d,%d,%d);"
-                            % (ds, rgb[0], rgb[1], rgb[2],
-                               ds, rgb[0], rgb[1], rgb[2]))
+        sent = _style_dataset(eng, ds, rgb, width)
         eng.app.Execute("win -a %s;" % graph)     # keep graph active for legend
         # NOTE: plotxy's Execute rc is UNRELIABLE (False even when the curve
         # is created). Never raise here; the caller verifies visually.
-        return {"graph": graph, "append_rc": bool(rc)}
+        return {"graph": graph, "append_rc": bool(rc),
+                "dataset": ds, "styled": sent}
     return _run(work)
 
 
@@ -770,6 +1197,14 @@ def op_graph_style(params):
             eng.app.Execute("layer.y.to = %s;" % params["y_to"])
             applied.append("layer.y.to")
             read_plan.append(("layer.y.to", "num"))
+        if "legend_x" in params:
+            eng.app.Execute("legend.x = %s;" % params["legend_x"])
+            applied.append("legend.x")
+            read_plan.append(("legend.x", "num"))
+        if "legend_y" in params:
+            eng.app.Execute("legend.y = %s;" % params["legend_y"])
+            applied.append("legend.y")
+            read_plan.append(("legend.y", "num"))
         if "legend_text" in params:
             eng.app.Execute('legend.text$ = "%s";' %
                             params["legend_text"].replace('"', ""))
@@ -783,6 +1218,58 @@ def op_graph_style(params):
                 readback[var] = "readback err: %s" % str(e)[:60]
         return {"applied": applied, "readback": readback,
                 "graph": str(eng.app.LTStr("%H"))}
+    return _run(work)
+
+
+def op_legend_set(params):
+    """Set a graph legend via the REGENERATION channel (the only path
+    that renders a swatch on every row): set plotted columns' Long
+    Names, `label -r legend; legend;`, then optionally overwrite with a
+    custom layout -- `columns`=2 pairs plots per row as
+    `\\l(a) %(a) \\l(b) %(b)` (auto-labels), `extra_lines` append plain
+    text rows. legend_x/legend_y position the box in AXIS DATA units.
+    Direct legend.text$ writes keep a swatch on the first row only."""
+    graph = params.get("graph")
+    labels = params.get("labels")            # [{"book","col","label"}]
+    columns = int(params.get("columns", 1))
+    extra_lines = params.get("extra_lines", [])
+    lx = params.get("legend_x")
+    ly = params.get("legend_y")
+
+    def work(eng):
+        if graph:
+            eng.app.Execute("win -a %s;" % graph)
+        gname = str(eng.app.LTStr("%H"))
+        for lab in labels or []:
+            eng.app.Execute('win -a %s; col(%d)[L]$ = "%s";'
+                            % (lab["book"], int(lab["col"]),
+                               str(lab["label"]).replace('"', "")))
+        if graph:
+            eng.app.Execute("win -a %s;" % graph)   # legend targets the graph
+        eng.app.Execute("label -r legend; legend;")
+        nplots = _active_layer_nplots(eng)
+        if columns > 1 or extra_lines:
+            CR = chr(13) + chr(10)
+            parts = []
+            if columns > 1:
+                for i in range(0, nplots, columns):
+                    seg = " ".join("\\l(%d) %%(%d)" % (pi, pi)
+                                   for pi in range(i + 1,
+                                                   min(i + columns,
+                                                       nplots) + 1))
+                    parts.append(seg)
+            else:
+                for pi in range(1, nplots + 1):
+                    parts.append("\\l(%d) %%(%d)" % (pi, pi))
+            parts += [str(x) for x in extra_lines]
+            eng.app.Execute('legend.text$ = "%s";'
+                            % CR.join(parts).replace('"', ""))
+        if lx is not None:
+            eng.app.Execute("legend.x = %g;" % float(lx))
+        if ly is not None:
+            eng.app.Execute("legend.y = %g;" % float(ly))
+        return {"graph": gname, "nplots": nplots,
+                "columns": columns, "extra_lines": len(extra_lines)}
     return _run(work)
 
 
@@ -802,22 +1289,40 @@ def op_graph_export(params):
         ext = {"png": ".png", "pdf": ".pdf", "tif": ".tif", "jpg": ".jpg",
                "emf": ".emf"}.get(fmt, "." + fmt)
         guest_file = os.path.join(out_dir.rstrip("\\"), gname + ext)
-        # pre-delete: expGraph pops a modal "File Exists?" otherwise
+        # a page Long Name makes expGraph name the file after IT, so the
+        # pre-delete below misses -> "File Exists!" modal -> watchdog kills
+        # it -> silent 0-byte export (figured out 2026-12-03 on reopened
+        # opju files, whose pages carry titles). Blank it for the export,
+        # restore afterwards.
+        saved_ln = ""
         try:
-            if os.path.exists(guest_file):
-                os.remove(guest_file)
+            saved_ln = str(eng.app.LTStr("page.longname$"))
         except Exception:
-            pass
-        rc = eng.app.Execute('expGraph type:=%s path:="%s";' % (fmt, out_dir))
-        size = 0
-        for _ in range(15):
+            saved_ln = ""
+        if saved_ln:
+            eng.app.Execute('page.longname$ = "";')
+        try:
+            # pre-delete: expGraph pops a modal "File Exists?" otherwise
             try:
-                size = os.path.getsize(guest_file)
+                if os.path.exists(guest_file):
+                    os.remove(guest_file)
             except Exception:
-                size = 0
-            if size > 8:
-                break
-            time.sleep(1)
+                pass
+            rc = eng.app.Execute('expGraph type:=%s path:="%s";'
+                                 % (fmt, out_dir))
+            size = 0
+            for _ in range(30):
+                try:
+                    size = os.path.getsize(guest_file)
+                except Exception:
+                    size = 0
+                if size > 8:
+                    break
+                time.sleep(1)
+        finally:
+            if saved_ln:
+                eng.app.Execute('page.longname$ = "%s";'
+                                % saved_ln.replace('"', ""))
         out = {"graph": gname, "exp_ok": bool(rc) and size > 8,
                "guest_file": guest_file, "host_file": to_host_path(guest_file),
                "size": size}
@@ -915,23 +1420,158 @@ def op_graph_export_all(params):
     return res
 
 
-def op_matrix_load(params):
-    """Create a new matrix window, fill it via COM PutMatrix and plot a
-    contour (Origin's native matrix->contour path)."""
-    data = params["data"]                       # 2-D numeric array
-    name = params.get("name", "esp")
+def op_heatmap(params):
+    """2-D field plot (contour or heatmap) from XYZ data -- the native
+    `plotxyz` / `plot_heatmapxyz` X-Functions with an iz:=(x,y,z) range
+    (verified live on 2026). Two input forms:
+      - book+xcol/ycol/zcol: the triad columns of an existing worksheet
+        (scan_x, scan_y, value -- the common output of 2-D parameter scans)
+      - data: a 2-D grid array (rows x cols), expanded to triads internally
+    The old COM PutMatrix + plot_contour pathway is dead on 2026 (both calls
+    return False), so everything goes through the verified X-Functions."""
+    book = params.get("book")
+    xcol = int(params.get("xcol", 1))
+    ycol = int(params.get("ycol", 2))
+    zcol = int(params.get("zcol", 3))
+    style = params.get("style", "contour")     # contour | heatmap
+    grid = params.get("data")                  # optional 2-D array
 
     def work(eng):
-        eng.app.Execute("win -tm;")
-        mobj = str(eng.app.LTStr("%C"))          # active matrix object name
-        if not mobj:
-            mobj = "MatY"
-        ok = eng.app.PutMatrix(mobj, data)
-        time.sleep(0.4)
-        rc = eng.app.Execute("plot_contour;")
+        src = book
+        cx, cy, cz = xcol, ycol, zcol
+        if grid is not None:
+            if not grid or not isinstance(grid[0], list):
+                raise ValueError("data must be a 2d array (rows of columns)")
+            rows, cols = len(grid), len(grid[0])
+            triads = []
+            for ri in range(rows):
+                for ci in range(cols):
+                    v = grid[ri][ci]
+                    if v is None:
+                        continue
+                    triads.append([ci, ri, v])   # x=col index, y=row index
+            eng.app.Execute("win -t data;")
+            tbook = str(eng.app.LTStr("%H"))
+            eng.app.Execute('col(1)[L]$ = "x_index"; col(2)[L]$ = "y_index";'
+                            'col(3)[L]$ = "value";')
+            ok = eng.app.PutWorksheet(tbook, triads, 0, 0)
+            if not ok:
+                raise RuntimeError("PutWorksheet failed for the triad book")
+            src = tbook
+            cx, cy, cz = 1, 2, 3
+        if not src:
+            raise ValueError("either 'data' (2d grid) or 'book' is required")
+        ws = eng.app.FindWorksheet(src)
+        if ws is None:
+            raise RuntimeError("worksheet not found: %s" % src)
+        ws.Activate()
+        xf = "plot_heatmapxyz" if style == "heatmap" else "plotxyz"
+        rc = eng.app.Execute("%s iz:=(%d,%d,%d);" % (xf, cx, cy, cz))
+        time.sleep(1.0)                        # async: %H/readbacks follow
         gname = str(eng.app.LTStr("%H"))
-        return {"matrix_object": mobj, "put_ok": bool(ok),
-                "contour_rc": bool(rc), "page": gname}
+        nplots = _active_layer_nplots(eng)
+        return {"graph": gname, "style": style, "op_rc": bool(rc),
+                "nplots": nplots, "source_book": src}
+    return _run(work)
+
+
+def _linfit(xs, ys):
+    """Closed-form least squares on paired sequences (pure Python: no
+    numpy on the guest). Returns slope, intercept, r, r2, n."""
+    n = 0
+    sx = sy = sxx = syy = sxy = 0.0
+    for x, y in zip(xs, ys):
+        n += 1
+        sx += x
+        sy += y
+        sxx += x * x
+        syy += y * y
+        sxy += x * y
+    if n < 2:
+        raise ValueError("need at least 2 numeric points, got %d" % n)
+    sxx -= sx * sx / n
+    syy -= sy * sy / n
+    sxy -= sx * sy / n
+    if sxx == 0:
+        raise ValueError("zero variance in X (vertical line cannot be fit)")
+    slope = sxy / sxx
+    intercept = (sy - slope * sx) / n
+    r = sxy / (sxx * syy) ** 0.5 if syy > 0 else 0.0
+    return slope, intercept, r, r * r, n
+
+
+def op_fit_linear(params):
+    """Linear regression y = slope*x + intercept on worksheet columns,
+    computed in closed form over COM GetWorksheet (deterministic; LabTalk
+    `lr` returned zeros on this build and FitLinear needs a report tree).
+    Optionally draws the fit line into `draw_to` (an existing graph) via
+    the validated >=5-row padded-book recipe -- 2-row books make plots
+    that exist but never render after save/reopen (fig4b, 2026-12-03)."""
+    book = params["book"]
+    xcol = int(params.get("xcol", 1))
+    ycol = int(params.get("ycol", 2))
+    x_from = params.get("x_from")
+    x_to = params.get("x_to")
+    draw_to = params.get("draw_to")            # optional graph page name
+    max_rows = int(params.get("max_rows", 500000))
+
+    def work(eng):
+        ws = eng.app.FindWorksheet(book)
+        if ws is None:
+            raise RuntimeError("worksheet not found: %s" % book)
+        xdata = eng.app.GetWorksheet(book, 0, xcol - 1,
+                                     max_rows - 1, xcol - 1)
+        ydata = eng.app.GetWorksheet(book, 0, ycol - 1,
+                                     max_rows - 1, ycol - 1)
+        if not xdata or not ydata:
+            raise RuntimeError("no data in columns %d/%d of %s"
+                               % (xcol, ycol, book))
+        xs, ys = [], []
+        for rx, ry in zip(xdata, ydata):
+            vx = rx[0] if rx else None
+            vy = ry[0] if ry else None
+            if not isinstance(vx, (int, float)) or \
+               not isinstance(vy, (int, float)):
+                continue
+            if x_from is not None and vx < x_from:
+                continue
+            if x_to is not None and vx > x_to:
+                continue
+            xs.append(float(vx))
+            ys.append(float(vy))
+        slope, intercept, r, r2, n = _linfit(xs, ys)
+        out = {"book": book, "xcol": xcol, "ycol": ycol, "n": n,
+               "slope": round(slope, 8), "intercept": round(intercept, 8),
+               "r": round(r, 6), "r2": round(r2, 6),
+               "x_from": min(xs), "x_to": max(xs)}
+        if draw_to:
+            eng.app.Execute("win -a %s;" % draw_to)
+            gname = str(eng.app.LTStr("%H"))
+            if gname != draw_to:
+                raise RuntimeError("graph not found or not active: %s"
+                                   % draw_to)
+            # >=5-row padded book (NaN gaps + repeated segment): a 2-row
+            # book creates a "zombie" plot that never renders on reopen.
+            nan = float("nan")
+            rows = [[xs[0], ys[0]], [nan, nan], [xs[-1], ys[-1]],
+                    [nan, nan], [xs[0], ys[0]], [xs[-1], ys[-1]]]
+            eng.app.Execute("win -t data;")
+            fbook = str(eng.app.LTStr("%H"))
+            eng.app.Execute('col(1)[L]$ = "x_fit"; col(2)[L]$ = "y_fit";')
+            ok = eng.app.PutWorksheet(fbook, rows, 0, 0)
+            ws2 = eng.app.FindWorksheet(fbook)
+            ws2.Activate()
+            eng.app.Execute("plotxy iy:=(1,2) plot:=200 ogl:=[%s]1!;"
+                            % draw_to)
+            # dataset name is deterministic (<shortbook>_<colletter> -- the
+            # graph_plots readback confirms it lands); %C is unreliable here
+            # because the just-created fit book confuses the active-dataset
+            # state on this build (observed 2026-12-04)
+            ds = "%s_%s" % (fbook, _col_letter(2))
+            out["fit_line"] = {"book": fbook, "dataset": ds,
+                               "put_ok": bool(ok), "graph": draw_to,
+                               "endpoints": [[xs[0], ys[0]], [xs[-1], ys[-1]]]}
+        return out
     return _run(work)
 
 
@@ -961,7 +1601,8 @@ OPS = {
     "project_save": op_project_save,
     "project_inventory": op_project_inventory,
     "graph_export_all": op_graph_export_all,
-    "matrix_load": op_matrix_load,
+    "heatmap": op_heatmap,
+    "fit_linear": op_fit_linear,
     "graph_add_plot": op_graph_add_plot,
     "graph_merge": op_graph_merge,
     "placeholder_panel": op_placeholder_panel,
@@ -973,7 +1614,12 @@ OPS = {
     "graph_style": op_graph_style,
     "graph_export": op_graph_export,
     "graph_inspect": op_graph_inspect,
+    "graph_plots": op_graph_plots,
+    "legend_set": op_legend_set,
+    "worksheet_stats": op_worksheet_stats,
     "labtalk": op_labtalk,
+    "project_open_begin": op_project_open_begin,
+    "project_open_status": op_project_open_status,
 }
 
 
@@ -996,6 +1642,12 @@ def _run(work, timeout=300):
             if stale and attempt == 1:
                 ENGINE.app = None      # force reconnect on retry
                 continue
+            if _origin_pid() is None:
+                # Origin died mid-op (crash): drop the dead COM object so the
+                # next op relaunches, and say so instead of a bare COM error.
+                ENGINE.app = None
+                msg += (" [Origin process died during the op -- likely "
+                        "crashed; it will relaunch on the next op]")
             return {"ok": False, "elapsed_s": round(time.time() - t0, 2),
                     "error": "%s: %s" % (type(e).__name__, str(e)[:400]),
                     "tb": traceback.format_exc()[-800:],

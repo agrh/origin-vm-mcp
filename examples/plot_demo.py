@@ -205,6 +205,93 @@ def selectivity(o):
     return r
 
 
+@fig
+def kinetics(o):
+    """Chemical kinetics: error-bar decay curve + verified linear fit on the
+    exponential tail (the x/y/err pattern of any field's kinetics data)."""
+    o.new_project()
+    book = o.load("demo_kinetics.csv")
+    g = o.call("graph_create", {"book": book, "ycols": [2], "xcol": 1,
+                                "plot_type": "linesym", "colors": [NPG[0]],
+                                "errcol": 3})["graphs"][0]["graph"]
+    o.style(graph=g, x_title="Time (s)", y_title="Concentration (mM)",
+            legend_text="\\l(1) measurement ± σ")
+    fl = o.call("fit_linear", {"book": book, "xcol": 1, "ycol": 2,
+                               "x_from": 15, "draw_to": g})
+    print("    tail fit: slope=%.4f r2=%.4f" % (fl["slope"], fl["r2"]))
+    r = o.export(g, "kinetics")
+    o.save("demo")
+    return r
+
+
+@fig
+def arrhenius(o):
+    """Arrhenius analysis via fit_linear: Ea = -slope * R from ln(k) vs 1000/T."""
+    o.new_project()
+    book = o.load("demo_arrhenius.csv")
+    g = o.call("graph_create", {"book": book, "ycols": [2], "xcol": 1,
+                                "plot_type": "scatter", "colors": [NPG[0]],
+                                "errcol": 3})["graphs"][0]["graph"]
+    o.style(graph=g, x_title="1000 / T (K⁻¹)", y_title="ln k")
+    fl = o.call("fit_linear", {"book": book, "xcol": 1, "ycol": 2,
+                               "draw_to": g})
+    R = 8.314  # J/(mol K); slope in K -> Ea = -slope * R * 1000 (kJ/mol)
+    ea = -fl["slope"] * R * 1000.0 / 1000.0
+    print("    Ea = %.1f kJ/mol (slope %.3f kK, r2 %.4f, n %d)"
+          % (ea, fl["slope"], fl["r2"], fl["n"]))
+    r = o.export(g, "arrhenius")
+    o.save("demo")
+    return r
+
+
+@fig
+def spectra(o):
+    """Stacked spectra (waterfall) -- the standard presentation for IR/Raman/
+    UV-vis/XPS series and time-resolved MD spectra."""
+    o.new_project()
+    book = o.load("demo_spectra.csv")
+    g = o.graph(book, [2, 3, 4], plot_type="waterfall")
+    o.style(graph=g, x_title="Wavelength (nm)", y_title="Intensity (a.u.)")
+    r = o.export(g, "spectra")
+    o.save("demo")
+    return r
+
+
+@fig
+def sampling(o):
+    """Sampled energy distributions: histogram + box plots (MC/MD sampling,
+    bootstrap error estimates -- any field)."""
+    o.new_project()
+    book = o.load("demo_samples.csv")
+    gh = o.graph(book, [1], plot_type="histogram")
+    o.style(graph=gh, x_title="E (meV)", y_title="Counts")
+    o.export(gh, "sampling_hist")
+    gb = o.call("graph_create", {"book": book, "ycols": [1],
+                                 "plot_type": "box"})["graphs"][0]["graph"]
+    o.style(graph=gb, y_title="E (meV)")
+    r2 = o.export(gb, "sampling_box")
+    o.save("demo")
+    return r2
+
+
+@fig
+def scan2d(o):
+    """2-D parameter scan as contour + heatmap (rate maps, PES slices, dose
+    matrices -- any scan_x/scan_y/value output)."""
+    o.new_project()
+    book = o.load("demo_scan2d.csv")
+    hm = o.call("heatmap", {"book": book, "xcol": 1, "ycol": 2, "zcol": 3,
+                            "style": "heatmap"})
+    o.style(graph=hm["graph"], x_title="Temperature (K)", y_title="pH")
+    r1 = o.export(hm["graph"], "scan2d_heatmap")
+    ct = o.call("heatmap", {"book": book, "xcol": 1, "ycol": 2, "zcol": 3,
+                            "style": "contour"})
+    o.style(graph=ct["graph"], x_title="Temperature (K)", y_title="pH")
+    r2 = o.export(ct["graph"], "scan2d_contour")
+    o.save("demo")
+    return r2
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
