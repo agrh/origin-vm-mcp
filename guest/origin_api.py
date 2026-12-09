@@ -1246,7 +1246,8 @@ def op_legend_set(params):
                                str(lab["label"]).replace('"', "")))
         if graph:
             eng.app.Execute("win -a %s;" % graph)   # legend targets the graph
-        eng.app.Execute("label -r legend; legend;")
+        if params.get("regen", True):
+            eng.app.Execute("label -r legend; legend;")
         nplots = _active_layer_nplots(eng)
         if columns > 1 or extra_lines:
             CR = chr(13) + chr(10)
