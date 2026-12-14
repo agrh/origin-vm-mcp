@@ -28,12 +28,26 @@ visual verification.
 4. **Special plots**: 2-D fields -> `heatmap` (2-D grid array, or x/y/z triad
    columns; style contour|heatmap); legends with swatches -> `legend_set`;
    verified linear regression -> `fit_linear` (optionally `draw_to` a graph)
-5. **Style**: `graph_style(x_title, y_title, x_from, x_to, legend_text)` —
-   every setting is verified by LabTalk readback; **readback mismatch = not
-   applied, retry or change method**
-6. **Export**: `graph_export(fmt=png|pdf|tif)` — PNG returns inline, **always
-   look at it before delivering** (check the `blank_check` verdict)
-7. **Recheck**: `graph_inspect` for deterministic axis/legend verification
+5. **Style**: `graph_style(x_title, y_title, x_from, x_to, legend_text, frame="box")`
+   for titles/ranges, then `publication_style(...)` for the journal look:
+   `title_size_pt`, `tick_size_pt`, `legend_size_pt`, `x_tick_inc`,
+   `y_tick_inc`, `x_minor_ticks`, `y_minor_ticks`, `line_width_pt`. Every
+   setting is verified by LabTalk readback; **readback mismatch = not
+   applied, retry or change method**.
+   - `line_width_pt` is in POINTS; internally it is converted to Origin's
+     `set -w` units (≈118.8×pt − 18.8, calibrated on Origin 2026 against
+     measured PDF stroke widths). Raw values below ~120 are ignored by
+     Origin, so passing `width=1.6` used to produce hairline curves.
+   - The four-sided frame is verified through `layer.x/y.opposite`
+     (`layer.box` readback is unreliable/no-op on 2026).
+   - `page.width/height` are NOT writable on 2026 (assignment collapses the
+     page to 2×2 pt); keep Origin's default page and let the 600-dpi export
+     do the work.
+6. **Export**: `graph_export(fmt=png|pdf|tif)` — PNG returns inline and a QA PDF
+   is audited for text/text, text/curve, text/frame and clipping collisions.
+   Delivery requires `figure_audit.verdict == "PASS"`; on failure inspect the
+   generated `.overlay.pdf`. `allow_failed_audit=True` is debugging-only.
+7. **Recheck**: `graph_inspect` for deterministic axis/legend/frame/layer geometry
 8. **Deliver**: `project_save(<path>.opju)` + tell the user where the file is
 
 ## Colors: user has the final say
@@ -56,6 +70,34 @@ Infer column semantics from names/units (e.g. `temperature_C` -> "Temperature
 
 ## Hard constraints (machine-verified; violating any hangs the pipeline)
 
+- **Four-sided Cartesian frames**: `graph_create`/`graph_style` apply
+  `layer.x/y.opposite = 1` and read them back (`layer.box` is sent too, but its
+  readback is unreliable on 2026); `graph_inspect` must report
+  `four_sided == True`. Non-Cartesian structure views are exempt.
+- **No label/legend on curves or frames**: place legends outside the data region
+  with `legend_set`/`legend_x`/`legend_y`; never accept a collision because the
+  corner looks empty at one zoom level.
+- **Legends**: use `legend_set` with `labels=[{book,col,label}]` (it writes
+  each column's Long Name and regenerates the legend so every row keeps its
+  swatch). `graph_style(legend_text=...)` accepts `\n` and turns it into a
+  real legend line break, but only the first row gets a swatch -- prefer
+  `legend_set`.
+- **Multi-column plots**: `graph_create(ycols=[2,3,4])` now really draws one
+  curve per column (the worksheet is reactivated before every `plotxy
+  ogl:=`); per-curve `colors`/`width` are applied by the names Origin
+  actually assigned (`layer.plotN.name$`), not by guessing `<book>_<col>`.
+- **Export**: `graph_export(dpi=600)` exports a vector PDF from Origin and
+  rasterises it with `pdftoppm` on the host, so the PNG carries true 600-dpi
+  detail. `out_dir` MUST be under `/Users/<user>` (the only share visible to
+  the VM); any other POSIX path now raises instead of silently writing
+  nowhere.
+- **Composites need a gap**: create panels first, then
+  `graph_merge(rows=..., cols=..., gap_mm=4)`. The bridge uses Origin's
+  `row`/`col` + `spaceunit="mm"` + `xgap`/`ygap` options, reads back layer
+  rectangles and rejects overlapping/touching panels.
+- **Final PDF audit is blocking**: `graph_export` runs it by default. A failed
+  audit writes an overlay PDF; fix the layout and re-export. Do not deliver with
+  `allow_failed_audit=True`.
 - **Opening existing projects**: only via `project_open` (native arg-launch,
   restarts Origin — warn the user about unsaved work first).
 - **Never** `app.Load` / `doc -o` / `doc -n` from COM (deadlocks while attached).

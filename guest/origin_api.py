@@ -122,6 +122,34 @@ def _col_letter(n):
     return letters
 
 
+def _dataset_name(ws, ycol):
+    """Dataset name as Origin writes it in a plot: <bookShortName>_<colLetter>."""
+    try:
+        name = str(ws.Name) if ws is not None else ""
+        return "%s_%s" % (name, _col_letter(int(ycol))) if name else ""
+    except Exception:
+        return ""
+
+
+def _plot_names(eng, max_plots=300):
+    """Actual dataplot dataset names of the active layer (layer.plotN.name$).
+
+    This is the ONLY authoritative name map: `Worksheet.Name` does not always
+    match the short name used in plots, and a wrong name makes `set -c/-w`
+    fail silently (root cause of uncoloured appended curves).
+    """
+    names = []
+    for pi in range(1, max_plots + 1):
+        try:
+            nm = str(eng.app.LTStr("layer.plot%d.name$" % pi))
+        except Exception:
+            break
+        if not nm or nm in ("0", "None", "--"):
+            break
+        names.append(nm)
+    return names
+
+
 # --------------------------------------------------------------------------
 # path mapping
 # --------------------------------------------------------------------------
@@ -142,7 +170,11 @@ def to_guest_path(p):
             return "\\\\Mac\\Home\\"
         return "\\\\Mac\\Home\\" + parts[1].replace("/", "\\")
     if p.startswith("/"):
-        return p.replace("/", "\\")   # guest-local absolute path, unix style
+        # A POSIX path outside the shared home is NOT reachable from the VM;
+        # silently converting it produced "export succeeded but no host_file".
+        raise ValueError(
+            "path %r is not shared with the VM; only /Users/%s (or a guest "
+            "path such as C:\\OriginExport) is writable" % (p, HOME_USER))
     return p                          # assume guest-native (C:\...) already
 
 
@@ -906,6 +938,27 @@ def _active_layer_nplots(eng, cap=300):
     return n
 
 
+# `set <dataset> -w` does NOT take points: it takes Origin's internal line
+# width units. Calibrated on Origin 2026 by measuring the stroke width of the
+# exported PDF (PyMuPDF) as a function of the value passed to -w:
+#     stroke_pt = 0.00842 * w + 0.158   ->   w = 118.8 * pt - 18.8
+# Values below ~120 are ignored by Origin (the curve keeps the theme width),
+# which is why passing 1.6/2.0 "pt" produced hair-thin lines.
+_WIDTH_UNITS_PER_PT = 118.8
+_WIDTH_OFFSET = 18.8
+
+
+def _width_native(pt):
+    """Convert a line width in POINTS to the value `set -w` expects."""
+    try:
+        pt = float(pt)
+    except (TypeError, ValueError):
+        return None
+    if pt <= 0:
+        return None
+    return max(1, int(round(_WIDTH_UNITS_PER_PT * pt - _WIDTH_OFFSET)))
+
+
 def _style_dataset(eng, ds, rgb, width):
     """Apply line/symbol color + fill + data width to ONE dataset via
     explicit `set <book>_<col>` commands (persists with the project, unlike
@@ -919,8 +972,9 @@ def _style_dataset(eng, ds, rgb, width):
                     "set %s -cf color(%d,%d,%d);"
                     % (ds, rgb[0], rgb[1], rgb[2],
                        ds, rgb[0], rgb[1], rgb[2]))
-    if width:
-        cmds.append("set %s -w %g;" % (ds, float(width)))
+    native = _width_native(width)
+    if native:
+        cmds.append("set %s -w %d;" % (ds, native))
     for c in cmds:
         eng.app.Execute(c)
     return cmds
@@ -999,6 +1053,84 @@ def _read_active_dataset(eng, tries=4, wait=0.8):
     return ""
 
 
+def _set_four_sided_frame(eng):
+    """Draw all four axis lines and verify by readback.
+
+    `layer.box = 1` is the documented switch, but on the deployed Origin 2026
+    build its readback is unreliable (returns 0 / garbage even when the frame
+    is drawn, and it is a NO-OP on freshly created pages in some sessions).
+    The per-axis "show opposite" flags ARE reliable and mean exactly the same
+    thing, so set both and verify those.
+    """
+    eng.app.Execute("layer.box = 1;")
+    eng.app.Execute("layer.x.opposite = 1; layer.y.opposite = 1;")
+    try:
+        ox = float(eng.app.LTVar("layer.x.opposite"))
+        oy = float(eng.app.LTVar("layer.y.opposite"))
+    except Exception as exc:
+        raise RuntimeError("cannot read back the opposite-axis flags for the "
+                           "four-sided frame") from exc
+    if ox != 1 or oy != 1:
+        raise RuntimeError("four-sided frame not applied: opposite axes = %r/%r"
+                           % (ox, oy))
+    return int(ox and oy)
+
+
+def _graph_layer_geometry(eng, max_layers=80):
+    """Read back layer rectangles on the active graph page.
+
+    Origin exposes layer geometry as ``layer.left/top/width/height``. Values
+    are returned in Origin's page units; the merge command requests millimetres
+    via ``spaceunit:="mm"``. The caller verifies separation, not a guessed unit
+    conversion.
+    """
+    layers = {}
+    for index in range(1, max_layers + 1):
+        name = "Graph%d" % index
+        try:
+            if eng.app.FindGraphLayer(name) is None:
+                continue
+            values = {}
+            for prop in ("left", "top", "width", "height"):
+                values[prop] = float(eng.app.LTVar("layer.%s" % prop))
+            if values["width"] <= 0 or values["height"] <= 0:
+                raise ValueError("non-positive layer size")
+            layers[name] = values
+        except Exception as exc:
+            raise RuntimeError("cannot read back merged layer geometry for %s: %s" % (name, exc)) from exc
+    if not layers:
+        raise RuntimeError("merged graph has no readable GraphN layers")
+    return layers
+
+
+def _verify_layer_separation(layers):
+    """Reject overlapping or touching layer rectangles; return the smallest gaps."""
+    boxes = {name: (v["left"], v["top"], v["left"] + v["width"], v["top"] + v["height"])
+             for name, v in layers.items()}
+    x_gaps, y_gaps = [], []
+    names = sorted(boxes)
+    for i, first in enumerate(names):
+        a = boxes[first]
+        for second in names[i + 1:]:
+            b = boxes[second]
+            overlap_x = min(a[2], b[2]) - max(a[0], b[0])
+            overlap_y = min(a[3], b[3]) - max(a[1], b[1])
+            if overlap_x > 1e-6 and overlap_y > 1e-6:
+                raise RuntimeError("merged subplots overlap: %s / %s" % (first, second))
+            x_gap = max(a[0] - b[2], b[0] - a[2])
+            y_gap = max(a[1] - b[3], b[1] - a[3])
+            if overlap_y > 0:
+                if x_gap <= 1e-6:
+                    raise RuntimeError("merged subplots touch horizontally: %s / %s" % (first, second))
+                x_gaps.append(x_gap)
+            if overlap_x > 0:
+                if y_gap <= 1e-6:
+                    raise RuntimeError("merged subplots touch vertically: %s / %s" % (first, second))
+                y_gaps.append(y_gap)
+    return {"min_x_gap": min(x_gaps) if x_gaps else None,
+            "min_y_gap": min(y_gaps) if y_gaps else None}
+
+
 def op_graph_create(params):
     book = params["book"]
     ycols = params.get("ycols", [2])
@@ -1041,14 +1173,21 @@ def op_graph_create(params):
                                    "plot_code": code, "group": False})
                 else:
                     g = graphs[0]["graph"]
+                    # plotxy reads the ACTIVE sheet: after the first plot the
+                    # graph owns the focus, so `iy:=(x,y)` silently resolves
+                    # against the graph and no curve is appended. Reactivate
+                    # the worksheet before every append (root cause of the
+                    # "ycols=[2,3] produced one curve" bug).
+                    ws.Activate()
                     eng.app.Execute(
                         "plotxy iy:=%s plot:=%d ogl:=[%s]1!;"
                         % (iy, code, g))
-                ds = _read_active_dataset(eng)
-                rgb = _color_rgb(specs[i] if i < len(specs) else None)
-                _style_dataset(eng, ds, rgb, width)
             if graphs:
                 eng.app.Execute("win -a %s;" % graphs[0]["graph"])
+            # style by the names Origin really assigned (see _plot_names)
+            for i, ds in enumerate(_plot_names(eng)[:len(ycols)]):
+                rgb = _color_rgb(specs[i] if i < len(specs) else None)
+                _style_dataset(eng, ds, rgb, width)
         elif len(ycols) > 1:
             # GROUP plot: one plotxy call draws all curves and Origin's
             # built-in color list cycles automatically (the only reliable
@@ -1074,6 +1213,9 @@ def op_graph_create(params):
             graphs.append({"graph": str(eng.app.LTStr("%H")),
                            "plot_code": code,
                            "dataset": ds, "styled": sent})
+        for graph in graphs:
+            eng.app.Execute("win -a %s;" % graph["graph"])
+            graph["frame"] = _set_four_sided_frame(eng)
         return {"graphs": graphs, "plot_type_requested": ptype}
     return _run(work)
 
@@ -1109,25 +1251,49 @@ def op_graph_add_plot(params):
             else "(%d,%d)" % (xcol, ycol)
         rc = eng.app.Execute("plotxy iy:=%s plot:=%d ogl:=[%s]1!;"
                              % (iy, code, graph))
-        ds = _read_active_dataset(eng)     # ACTIVE dataset name of new plot
+        # `plotxy ... ogl:=` does not leave %C resolving reliably and
+        # Worksheet.Name does not always equal the plot's dataset name, so
+        # take the NEW plot's real name from layer.plotN.name$.
+        eng.app.Execute("win -a %s;" % graph)
+        names = _plot_names(eng)
+        ds = names[-1] if names else ""
+        if not ds:
+            ds = _read_active_dataset(eng)  # last resort
         rgb = _color_rgb(color)
         sent = _style_dataset(eng, ds, rgb, width)
         eng.app.Execute("win -a %s;" % graph)     # keep graph active for legend
+        frame = _set_four_sided_frame(eng)
         # NOTE: plotxy's Execute rc is UNRELIABLE (False even when the curve
         # is created). Never raise here; the caller verifies visually.
         return {"graph": graph, "append_rc": bool(rc),
-                "dataset": ds, "styled": sent}
+                "dataset": ds, "styled": sent, "frame": frame}
     return _run(work)
 
 
 def op_graph_merge(params):
-    """Merge all current graph pages into one page (rows x cols)."""
-    rows = params.get("rows", 1)
-    cols = params.get("cols", 2)
+    """Merge all current graph pages into one page with verified panel gaps."""
+    rows = int(params.get("rows", 1))
+    cols = int(params.get("cols", 2))
+    gap_mm = int(params.get("gap_mm", 4))
+    if rows < 1 or cols < 1:
+        raise ValueError("rows and cols must be positive")
+    if gap_mm < 1:
+        raise ValueError("gap_mm must be at least 1 mm")
 
     def work(eng):
-        rc = eng.app.Execute("merge_graph rows:=%d cols:=%d;" % (rows, cols))
-        return {"merge_rc": bool(rc), "merged_page": str(eng.app.LTStr("%H"))}
+        # Origin's X-Function uses row/col (not rows/cols); spaceunit selects
+        # millimetres for xgap/ygap. The old rows/cols spelling was silently
+        # ignored and was one source of unreliable composites.
+        command = ('merge_graph row:=%d col:=%d spaceunit:="mm" '
+                   'xgap:=%d ygap:=%d leftmg:=5 rightmg:=5 topmg:=5 bottommg:=5;'
+                   % (rows, cols, gap_mm, gap_mm))
+        rc = eng.app.Execute(command)
+        layers = _graph_layer_geometry(eng)
+        separation = _verify_layer_separation(layers)
+        return {"merge_rc": bool(rc), "merged_page": str(eng.app.LTStr("%H")),
+                "rows": rows, "cols": cols, "gap_mm": gap_mm,
+                "layers": layers, "separation": separation,
+                "gap_verified": True}
     return _run(work)
 
 
@@ -1164,6 +1330,9 @@ def op_page_delete(params):
 
 def op_graph_style(params):
     graph = params.get("graph")
+    frame = params.get("frame", "box")
+    if frame not in {"box", "none"}:
+        raise ValueError("frame must be 'box' or 'none'")
     cmds = []
     read_plan = []
 
@@ -1171,6 +1340,13 @@ def op_graph_style(params):
         if graph:
             eng.app.Execute("win -a %s;" % graph)
         applied, readback = [], {}
+        if frame == "box":
+            applied.append("layer.box")
+            readback["layer.box"] = str(_set_four_sided_frame(eng))
+        else:
+            eng.app.Execute("layer.box = 0;")
+            applied.append("layer.box")
+            readback["layer.box"] = str(eng.app.LTVar("layer.box"))
         if "x_title" in params:
             eng.app.Execute('xb.text$ = "%s";' % params["x_title"].replace('"', ""))
             applied.append("xb.text$")
@@ -1206,8 +1382,11 @@ def op_graph_style(params):
             applied.append("legend.y")
             read_plan.append(("legend.y", "num"))
         if "legend_text" in params:
-            eng.app.Execute('legend.text$ = "%s";' %
-                            params["legend_text"].replace('"', ""))
+            # Python "\n" used to reach Origin literally ("Spin up\nSpin down"
+            # was rendered as one row). Origin separates legend rows with CR+LF.
+            text = str(params["legend_text"]).replace("\r\n", "\n")
+            text = (chr(13) + chr(10)).join(text.split("\n")).replace('"', "")
+            eng.app.Execute('legend.text$ = "%s";' % text)
             applied.append("legend.text$")
             read_plan.append(("legend.text$", "str"))
         for var, kind in read_plan:
@@ -1218,6 +1397,88 @@ def op_graph_style(params):
                 readback[var] = "readback err: %s" % str(e)[:60]
         return {"applied": applied, "readback": readback,
                 "graph": str(eng.app.LTStr("%H"))}
+    return _run(work)
+
+
+def op_publication_style(params):
+    """Apply a journal-figure style to a graph in ONE call and read it back.
+
+    Tuned to match the matplotlib reference used for the MOF DOS delivery:
+    compact page, 16 pt axis titles, 13 pt tick labels, 12 pt legend,
+    four-sided frame, explicit major/minor tick steps and a per-plot line
+    width given in POINTS (converted to Origin's internal `set -w` units).
+
+    Parameters (all optional except `graph`):
+      page_width_cm, page_height_cm
+      title_size_pt (16), tick_size_pt (13), legend_size_pt (12)
+      line_width_pt (1.8)         applied to EVERY plot of the active layer
+      x_tick_inc, y_tick_inc      major tick increment in axis units
+      x_minor_ticks, y_minor_ticks (1)
+      box (1 = four-sided frame)
+    """
+    graph = params.get("graph")
+
+    def work(eng):
+        if graph:
+            eng.app.Execute("win -a %s;" % graph)
+        gname = str(eng.app.LTStr("%H"))
+        applied, readback = [], {}
+
+        def ex(cmd, var=None, kind="num"):
+            eng.app.Execute(cmd)
+            applied.append(cmd.split("=")[0].strip())
+            if var:
+                try:
+                    readback[var] = (str(eng.app.LTStr(var)) if kind == "str"
+                                     else float(eng.app.LTVar(var)))
+                except Exception as exc:
+                    readback[var] = "readback err: %s" % str(exc)[:60]
+
+        # NOTE (2026-12): `page.width/height` are NOT writable on the deployed
+        # Origin 2026 build -- assigning them collapses the page to ~2x2 pt
+        # (verified: page.width=18 -> exported PDF 2 x 2 pts). The default
+        # page (772 x 548 pt = 10.7 x 7.6 in) is already large enough for a
+        # 600-dpi figure, so sizing is skipped and reported instead of
+        # corrupting the page.
+        if params.get("page_width_cm") or params.get("page_height_cm"):
+            readback["page_size"] = "unchanged (page.width/height not writable on this build)"
+        if params.get("box", 1):
+            eng.app.Execute("layer.box = 1;")
+            try:
+                readback["layer.box"] = float(eng.app.LTVar("layer.box"))
+            except Exception:
+                readback["layer.box"] = "unreadable"
+            applied.append("layer.box")
+        for key, var in (("title_size_pt", "xb.fsize"), ("title_size_pt", "yl.fsize"),
+                         ("tick_size_pt", "layer.x.label.pt"),
+                         ("tick_size_pt", "layer.y.label.pt"),
+                         ("legend_size_pt", "legend.fsize")):
+            if params.get(key):
+                ex("%s = %s;" % (var, params[key]), var)
+        for key, var in (("x_tick_inc", "layer.x.inc"),
+                         ("y_tick_inc", "layer.y.inc"),
+                         ("x_minor_ticks", "layer.x.minorTicks"),
+                         ("y_minor_ticks", "layer.y.minorTicks")):
+            if params.get(key) is not None:
+                ex("%s = %s;" % (var, params[key]), var)
+
+        # per-plot line width: appended curves are only addressable by name
+        width = params.get("line_width_pt")
+        native = _width_native(width) if width else None
+        plots = []
+        if native:
+            for pi in range(1, 301):
+                try:
+                    nm = str(eng.app.LTStr("layer.plot%d.name$" % pi))
+                except Exception:
+                    break
+                if not nm or nm in ("0", "None", "--"):
+                    break
+                eng.app.Execute("set %s -w %d;" % (nm, native))
+                plots.append(nm)
+            readback["line_width_native"] = native
+            readback["width_applied_to"] = plots
+        return {"graph": gname, "applied": applied, "readback": readback}
     return _run(work)
 
 
@@ -1320,6 +1581,31 @@ def op_graph_export(params):
                 if size > 8:
                     break
                 time.sleep(1)
+            qa_file = guest_file if fmt == "pdf" else None
+            if params.get("qa_pdf") and fmt != "pdf":
+                qa_dir = to_guest_path(params.get("qa_dir") or
+                                       os.path.join(out_dir, "_qa"))
+                ensure_dir(qa_dir)
+                if not qa_dir.endswith(("\\", "/")):
+                    qa_dir += "\\"
+                qa_file = os.path.join(qa_dir.rstrip("\\"), gname + ".pdf")
+                try:
+                    if os.path.exists(qa_file):
+                        os.remove(qa_file)
+                except Exception:
+                    pass
+                eng.app.Execute('expGraph type:=pdf path:="%s";' % qa_dir)
+                qa_size = 0
+                for _ in range(30):
+                    try:
+                        qa_size = os.path.getsize(qa_file)
+                    except Exception:
+                        qa_size = 0
+                    if qa_size > 8:
+                        break
+                    time.sleep(1)
+                if qa_size <= 8:
+                    raise RuntimeError("QA PDF export failed: %s" % qa_file)
         finally:
             if saved_ln:
                 eng.app.Execute('page.longname$ = "%s";'
@@ -1327,6 +1613,8 @@ def op_graph_export(params):
         out = {"graph": gname, "exp_ok": bool(rc) and size > 8,
                "guest_file": guest_file, "host_file": to_host_path(guest_file),
                "size": size}
+        if qa_file:
+            out["qa_pdf"] = to_host_path(qa_file)
         if fmt == "png" and size > 8 and size < 8 * 1024 * 1024:
             with open(guest_file, "rb") as f:
                 out["png_base64"] = base64.b64encode(f.read()).decode("ascii")
@@ -1352,6 +1640,22 @@ def op_graph_inspect(params):
                 res[var] = eng.app.LTStr(var)
             except Exception:
                 res[var] = None
+        try:
+            res["layer.box"] = float(eng.app.LTVar("layer.box"))
+        except Exception:
+            res["layer.box"] = None
+        # layer.box readback is unreliable on Origin 2026; the opposite-axis
+        # flags are the dependable truth for "is the frame four-sided".
+        try:
+            res["opposite_axes"] = [float(eng.app.LTVar("layer.x.opposite")),
+                                    float(eng.app.LTVar("layer.y.opposite"))]
+            res["four_sided"] = all(v == 1 for v in res["opposite_axes"])
+        except Exception:
+            res["four_sided"] = None
+        try:
+            res["layer_geometry"] = _graph_layer_geometry(eng)
+        except Exception as exc:
+            res["layer_geometry_error"] = str(exc)[:160]
         return res
     return _run(work)
 
@@ -1616,6 +1920,7 @@ OPS = {
     "graph_export": op_graph_export,
     "graph_inspect": op_graph_inspect,
     "graph_plots": op_graph_plots,
+    "publication_style": op_publication_style,
     "legend_set": op_legend_set,
     "worksheet_stats": op_worksheet_stats,
     "labtalk": op_labtalk,

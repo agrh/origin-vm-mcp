@@ -8,6 +8,8 @@
 import base64
 import json
 import os
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -75,6 +77,28 @@ def _require_ok(res):
     if not res.get("ok"):
         raise RuntimeError(json.dumps(res, ensure_ascii=False)[:800])
     return res["data"]
+
+
+def _audit_pdf(path, overlay=None, strict=False):
+    """Run the vendored Apache-2.0 rendered-collision auditor."""
+    script = os.path.join(REPO, "vendor", "nature_figure_audit",
+                          "audit_figure_collisions.py")
+    if not os.path.exists(script):
+        raise RuntimeError("figure auditor not found: %s" % script)
+    command = [sys.executable, script, str(path), "--json"]
+    if overlay:
+        command += ["--overlay-pdf", str(overlay)]
+    if strict:
+        command.append("--strict")
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    if result.returncode not in (0, 1):
+        raise RuntimeError("figure audit failed to run: %s" %
+                           (result.stderr or result.stdout)[-800:])
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("figure auditor returned invalid JSON: %s" %
+                           result.stdout[-400:]) from exc
 
 
 def _blank_stats(png_bytes):
@@ -251,10 +275,11 @@ def fit_linear(book: str, xcol: int = 1, ycol: int = 2,
 
 
 @mcp.tool()
-def graph_merge(rows: int = 1, cols: int = 2) -> str:
-    """Merge ALL current graph pages into one rows x cols composite page. Create the panels first, then call this."""
+def graph_merge(rows: int = 1, cols: int = 2, gap_mm: int = 4) -> str:
+    """Merge ALL current graph pages into one rows x cols composite page with a verified gap in millimetres. Create the panels first, then call this; overlapping/touching layers fail."""
     return json.dumps(_require_ok(_call("graph_merge", {"rows": rows,
-                                                        "cols": cols})),
+                                                        "cols": cols,
+                                                        "gap_mm": gap_mm})),
                       ensure_ascii=False)
 
 
@@ -277,14 +302,31 @@ def graph_style(graph: str = None, x_title: str = None, y_title: str = None,
                 x_from: float = None, x_to: float = None,
                 y_from: float = None, y_to: float = None,
                 legend_text: str = None, legend_x: float = None,
-                legend_y: float = None) -> str:
-    """Style the active (or named) graph in ONE call: axis titles, axis ranges, legend, legend position. `legend_x`/`legend_y` are in AXIS DATA units (e.g. to park the legend in an empty corner of the data space). Every setting is verified by LabTalk readback and the readback values are returned."""
+                legend_y: float = None, frame: str = "box") -> str:
+    """Style the active (or named) graph in ONE call: four-sided frame (default), axis titles, axis ranges, legend, legend position. `legend_x`/`legend_y` are in AXIS DATA units. Every setting is verified by LabTalk readback."""
     params = {k: v for k, v in dict(
         graph=graph, x_title=x_title, y_title=y_title, x_from=x_from,
         x_to=x_to, y_from=y_from, y_to=y_to,
         legend_text=legend_text, legend_x=legend_x,
-        legend_y=legend_y).items() if v is not None}
+        legend_y=legend_y, frame=frame).items() if v is not None}
     return json.dumps(_require_ok(_call("graph_style", params)),
+                      ensure_ascii=False)
+
+
+@mcp.tool()
+def publication_style(graph: str = None, title_size_pt: float = None,
+                      tick_size_pt: float = None, legend_size_pt: float = None,
+                      line_width_pt: float = None, x_tick_inc: float = None,
+                      y_tick_inc: float = None, x_minor_ticks: int = None,
+                      y_minor_ticks: int = None, box: int = 1) -> str:
+    """Apply a journal-figure style in ONE call: axis-title / tick / legend font sizes (pt), major & minor tick steps, per-plot line width in POINTS (converted to Origin's internal `set -w` units), four-sided frame. Page size is left at Origin's default (page.width/height are not writable on 2026). Every value is read back and returned."""
+    params = {k: v for k, v in dict(
+        graph=graph, title_size_pt=title_size_pt, tick_size_pt=tick_size_pt,
+        legend_size_pt=legend_size_pt, line_width_pt=line_width_pt,
+        x_tick_inc=x_tick_inc, y_tick_inc=y_tick_inc,
+        x_minor_ticks=x_minor_ticks, y_minor_ticks=y_minor_ticks,
+        box=box).items() if v is not None}
+    return json.dumps(_require_ok(_call("publication_style", params)),
                       ensure_ascii=False)
 
 
@@ -303,18 +345,61 @@ def legend_set(graph: str = None, labels: list = None, columns: int = 1,
 @mcp.tool()
 def graph_export(graph: str = None, fmt: str = "png",
                  out_dir: str = "/Users/dfan/origin_figs",
-                 dpi: int = 600):
-    """Export a graph (default: active graph) as png/pdf/tif into `out_dir`.
-    PNG is upscaled to `dpi` (default 600, pass dpi=0 to keep native) and the
-    DPI metadata is written so Word/PPT insert at the correct physical size.
-    The image is returned inline so you can visually verify it. Colors: pass
-    NPG palette names via graph_create/graph_add_plot `colors`/`color`."""
+                 dpi: int = 600, audit: bool = True,
+                 allow_failed_audit: bool = False):
+    """Export a graph as png/pdf/tif into `out_dir` and audit the final PDF geometry.
+
+    PNG is returned inline for visual verification. By default a QA PDF is
+    exported alongside raster formats and checked for text/text, text/curve,
+    text/frame and clipping collisions; failures block delivery and write an
+    overlay PDF. Set `allow_failed_audit=True` only for deliberate debugging.
+    """
     # NOTE: no return annotation on purpose -- the SDK builds a structured
     # output model from `-> str` and then a (Image, str) tuple fails
     # pydantic validation; without it the tuple unfolds into
     # image + text content, which is the documented behavior.
-    res = _require_ok(_call("graph_export", {"graph": graph, "fmt": fmt,
-                                             "dir": out_dir}))
+    qa_dir = os.path.join(out_dir, "_qa")
+    # PNG at a TRUE dpi: Origin renders raster at ~96 dpi, and up-scaling that
+    # bitmap (previous behaviour) only interpolates. Export a vector PDF from
+    # Origin and rasterise it here at the requested dpi with pdftoppm, so
+    # 600-dpi deliverables carry real resolution.
+    want_png = fmt == "png" and dpi and dpi > 0 and shutil.which("pdftoppm")
+    guest_fmt = "pdf" if want_png else fmt
+    res = _require_ok(_call("graph_export", {"graph": graph, "fmt": guest_fmt,
+                                             "dir": out_dir,
+                                             "qa_pdf": bool(audit),
+                                             "qa_dir": qa_dir}))
+    if audit:
+        pdf = res.get("qa_pdf") or (res.get("host_file") if fmt == "pdf" else None)
+        if not pdf:
+            raise RuntimeError("figure audit requested but Origin returned no QA PDF")
+        overlay = os.path.splitext(pdf)[0] + ".overlay.pdf"
+        report = _audit_pdf(pdf, overlay=overlay, strict=True)
+        res["figure_audit"] = report
+        if report["summary"]["fail"] or report["summary"]["warn"]:
+            if not allow_failed_audit:
+                raise RuntimeError("figure audit failed (%d fail, %d warn); inspect %s" %
+                                   (report["summary"]["fail"], report["summary"]["warn"], overlay))
+    if want_png:
+        pdf = res.get("host_file")
+        if not pdf or not pdf.lower().endswith(".pdf"):
+            raise RuntimeError("vector export for PNG rasterisation failed: %r" % pdf)
+        png_path = os.path.splitext(pdf)[0] + ".png"
+        rc = subprocess.run(["pdftoppm", "-r", str(int(dpi)), "-png",
+                             "-singlefile", pdf, os.path.splitext(png_path)[0]],
+                            capture_output=True, text=True)
+        if rc.returncode != 0 or not os.path.exists(png_path):
+            raise RuntimeError("pdftoppm failed: %s" % rc.stderr[:200])
+        res["png_from_pdf"] = True
+        res["host_file"] = png_path
+        res["guest_file"] = os.path.splitext(res.get("guest_file", ""))[0] + ".png"
+        res["size"] = os.path.getsize(png_path)
+        res["dpi"] = int(dpi)
+        with open(png_path, "rb") as f:
+            png = f.read()
+        res["blank_check"] = _blank_stats(png)
+        meta = json.dumps(res, ensure_ascii=False)
+        return Image(data=png), meta
     if fmt == "png" and res.get("png_base64"):
         import io
         png = base64.b64decode(res.pop("png_base64"))
@@ -343,9 +428,16 @@ def graph_export(graph: str = None, fmt: str = "png",
 
 @mcp.tool()
 def graph_inspect(graph: str = None) -> str:
-    """Read back graph geometry: axis ranges, axis titles, legend (deterministic verification)."""
+    """Read back graph geometry: axis ranges/titles, legend, four-sided frame state, and layer rectangles (overlap/gap verification)."""
     return json.dumps(_require_ok(_call("graph_inspect", {"graph": graph})),
                       ensure_ascii=False)
+
+
+@mcp.tool()
+def figure_audit(pdf: str, overlay: str = None, strict: bool = True) -> str:
+    """Audit a final PDF figure for text/text, text/curve, text/frame and clipping collisions. Writes an optional overlay PDF; strict treats WARN as blocking."""
+    report = _audit_pdf(pdf, overlay=overlay, strict=strict)
+    return json.dumps(report, ensure_ascii=False)
 
 
 @mcp.tool()

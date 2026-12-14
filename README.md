@@ -53,14 +53,14 @@ macOS / Linux host                              Windows VM / guest (10.211.55.x)
         data & exports flow through the Parallels shared folder (\\Mac\Home ↔ /Users/…)
 ```
 
-Design decisions and the Origin COM pathologies that forced them are documented in `docs/phase0-report.md` (rot-based COM, dialog watchdog, async `impasc`, dataset-name coloring, …).
+Design decisions and the Origin COM pathologies that forced them are captured inline in the Troubleshooting table and the **Validated LabTalk idioms** section below (rot-based COM, dialog watchdog, async `impasc`, dataset-name coloring, …).
 
 ## Requirements
 
 | Component | Host (macOS/Linux) | Guest (Windows) |
 |---|---|---|
 | Origin | — | **2021 or newer** (tested on 2026 b10.3) |
-| Python | ≥ 3.10 with `mcp>=1.2,<2`, `pillow`, `numpy` | 3.9–3.12 (ARM64 native works great on Windows-on-ARM) with `pywin32` |
+| Python | ≥ 3.10 with `mcp>=1.2,<2`, `pillow`, `numpy`, `pymupdf` (figure QA, `requirements-figure-qa.txt`); Poppler (`pdftoppm`) for true-600-dpi PNG | 3.9–3.12 (ARM64 native works great on Windows-on-ARM) with `pywin32` |
 | Virtualization | Parallels Desktop (any edition) | Parallels Tools installed, user logged into the desktop session |
 | Network | guest reachable (default `http://10.211.55.3:8765`) | TCP port 8765 open from the host subnet |
 
@@ -94,8 +94,8 @@ Install origin-vm-mcp from https://github.com/agrh/origin-vm-mcp following its R
 
 1. Host side: clone the repo to ~/Codes/origin-vm-mcp, unzip
    origin-vm-mcp-src.zip (same folder) so guest/ and host/ are present, create a
-   Python 3.10+ venv, pip install "mcp>=1.2,<2" pillow numpy, and generate a
-   token at .api_token.
+   Python 3.10+ venv, pip install "mcp>=1.2,<2" pillow numpy -r requirements-figure-qa.txt,
+   and generate a token at .api_token.
 2. Guest side: my Parallels VM is named "<VM NAME>" (find it with prlctl list --all).
    Using `prlctl exec "<VM NAME>" cmd /c ...`, copy guest/install.ps1 and
    guest/origin_api.py from the shared folder into the VM and run install.ps1 in an
@@ -140,7 +140,8 @@ It prints the guest IP, port and token at the end. Re-running is safe (idempoten
 git clone https://github.com/agrh/origin-vm-mcp.git
 cd origin-vm-mcp
 python3 -m venv .venv
-.venv/bin/pip install "mcp>=1.2,<2" pillow numpy
+.venv/bin/pip install "mcp>=1.2,<2" pillow numpy -r requirements-figure-qa.txt
+brew install poppler    # pdftoppm: rasterises the vector PDF into true-600-dpi PNG
 python3 -c 'import secrets;print(secrets.token_hex(16))' > .api_token
 # put the SAME token into the guest (guest\install.ps1 or C:\OriginProbe\api_token)
 ```
@@ -217,35 +218,42 @@ The host server reads `ORIGIN_VM_URL` (default `http://10.211.55.3:8765`) and `O
 | `graph_add_plot` | append a curve to an existing page (`errcol` supported) |
 | `heatmap` | 2-D field plot: contour/heatmap — from a 2-D grid array directly, or from scan_x/scan_y/value triad columns of a worksheet (the common 2-D parameter-scan output) |
 | `fit_linear` | closed-form linear regression (returns slope/intercept/r²/n; `x_from`/`x_to` restrict the range, e.g. Arrhenius branch); `draw_to` appends the fit line to an existing graph (>=5-row padded book — 2-row books never render after save/reopen) |
-| `graph_style` | axis titles, ranges, legend — every setting is **verified by LabTalk readback** |
-| `graph_export` | PNG inline (agent sees it) + pdf/tif; **default 600 dpi**; result includes a **`blank_check`** verdict (quadrant-spread pixel test that flags graphs saved without renderable plots) |
+| `graph_style` | four-sided frame (`frame="box"`, default), axis titles, ranges, legend — every setting is **verified by LabTalk readback** |
+| `publication_style` | one-call journal look: axis-title / tick / legend font sizes, major & minor tick steps, per-plot line width in **points** (converted to Origin's internal `set -w` units), four-sided frame; every value read back |
+| `graph_export` | PNG inline + pdf/tif; **true 600 dpi** (vector PDF exported from Origin, rasterised with `pdftoppm` on the host); `out_dir` must live under `/Users/<user>`; `blank_check` plus a **final PDF collision audit** (text/text, text/curve, text/frame, clipping). Failed audits block delivery and write an overlay PDF; `allow_failed_audit=True` is debugging-only |
+| `figure_audit` | audit any final PDF with the vendored Apache-2.0 collision checker; optional overlay PDF; strict mode blocks WARN |
 | `graph_plots` | list a graph's dataplots (index + dataset name) — verify plots exist after create/append/save+reopen |
 | `legend_set` | rebuild a legend via the regeneration channel (full swatches): column labels, 1/2-column pairing (`\\l(n) %(n)` auto-labels), extra text rows (style keys), position in axis data units |
-| `graph_inspect` | deterministic readback of axes/titles/legend |
-| `graph_merge`, `placeholder_panel`, `page_delete` | composites and housekeeping |
+| `graph_inspect` | deterministic readback of axes/titles/legend, four-sided frame state and layer geometry |
+| `graph_merge`, `placeholder_panel`, `page_delete` | composites and housekeeping; `graph_merge(rows, cols, gap_mm=4)` uses Origin's `row`/`col` + millimetre gap options and verifies layer separation |
 | `labtalk` | escape hatch with `read` map for verified readbacks |
 
 ### User control & defaults
 
 Colors follow the **NPG / Nature palette** by default (`npg_red #E64B35, npg_cyan #4DBBD5, npg_teal #00A087, npg_navy #3C5488, …`) but the **user always has the final say**: pass `colors=["npg_navy","npg_orange"]`, a single palette name, an index, or raw `[r,g,b]` to any plotting tool. Style (fonts, sizes, line widths) inherits the Origin template — apply your journal theme afterwards in Origin if needed.
 
-Exports default to **600 dpi PNG** (DPI metadata written so Word/PPT insert at correct physical size); pass `dpi=0` for native or choose `pdf`/`tif`.
+Exports default to **600 dpi PNG**: Origin renders vector PDF and the host rasterises it with `pdftoppm`, so the bitmap carries real 600-dpi resolution (no LANCZOS up-scaling). Pass `dpi=0` for the native raster or choose `pdf`/`tif`.
+
+Line widths are given in **points** (`width=` / `line_width_pt=`); internally they are converted to Origin's `set -w` units (≈118.8×pt − 18.8, calibrated on Origin 2026 against measured PDF stroke widths) — raw values below ~120 are ignored by Origin.
 
 ## Worked example
 
-`examples/` is a self-contained demo over a **synthetic** EOS dataset
-(Birch-Murnaghan-like curves for 4 frameworks):
+`examples/` is a self-contained demo over **synthetic** datasets covering the
+main simulation figure families (parity, EOS, phonons, RDF, MSD, NEB,
+isotherms, PXRD, training loss, selectivity, kinetics/Arrhenius fits,
+waterfall spectra, histogram/box sampling, 2-D scans):
 
 ```bash
-python examples/make_demo_data.py    # generate the synthetic CSV (numpy)
-python examples/plot_demo.py         # drive Origin: import -> group plot ->
-                                     # style -> 600 dpi export -> demo.opju
+python examples/make_demo_data.py                # generate the synthetic CSVs (numpy)
+python examples/plot_demo.py                     # drive Origin for every dataset
+python examples/plot_demo.py --only eos,kinetics # or just a subset
 ```
 
-The EOS recipe is a short function built on the public tools
-(`data_load`/`data_from_file` -> `graph_create` (group plot) -> `graph_style`
--> `graph_export` -> `project_save`) — copy it and adapt it to your own data.
-Outputs land in `examples/figures/`.
+Each recipe is a short function built on the public tools
+(`data_from_file` -> `graph_create`/`heatmap`/`fit_linear` -> `graph_style`
+-> `graph_export` -> `project_save`) — copy one and adapt it to your own
+data. Figures land in `examples/figures/<name>/`, the project in
+`examples/figures/demo.opju`.
 
 ## Troubleshooting
 
@@ -305,10 +313,12 @@ any of them silently produces empty or unstyled files:
 ```
 guest/    VM-side bridge: origin_api.py (stdlib HTTP + pywin32), install.ps1
 host/     MCP server (origin_mcp_server.py) + origin_vm.py helper (doctor/up/deploy)
-examples/ synthetic demo data + EOS demo driver (make_demo_data.py, plot_demo.py)
+examples/ synthetic demo data + demo driver for every figure family
+          (make_demo_data.py, plot_demo.py)
 skill/    origin-plot agent skill (usage workflow + MLIP figure recipes)
-tests/    MCP stdio end-to-end test, offline unit tests, 18-case robustness suite
-docs/     phase0 feasibility report, SETUP manual, per-client configs
+tests/    MCP stdio end-to-end test, offline unit tests (incl. figure QA),
+          18-case robustness suite
+docs/     SETUP manual, per-client configs
 ```
 
 ## License

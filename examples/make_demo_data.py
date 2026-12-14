@@ -2,7 +2,7 @@
 """Generate synthetic demo data for every MLIP/simulation figure family.
 
 Produces tidy CSVs in examples/data/ so the worked example in
-scripts/make_figures.py runs without any real research data.
+examples/plot_demo.py runs without any real research data.
 """
 import csv
 import math
