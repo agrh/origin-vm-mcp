@@ -155,17 +155,34 @@ class PdfAuditTests(unittest.TestCase):
             report = self.host._audit_pdf(path)
             self.assertTrue(any(f["kind"] == "text-page-clipping" for f in report["findings"]))
 
+    def test_origin_char_split_text_is_not_false_positive(self):
+        # Origin exports text glyph-by-glyph: PyMuPDF's dict "lines" are char
+        # fragments with full-line-height bboxes that overlap each other,
+        # while each get_texttrace() run carries the true label bbox.  The
+        # audit must build text boxes from the traces (regression: a single
+        # title was reported as overlapping itself and cell labels produced
+        # spurious text-fill WARNs).
+        fixture = REPO / "tests" / "fixtures" / "origin_heatmap_labels.pdf"
+        report = self.host._audit_pdf(fixture)
+        self.assertEqual(report["verdict"], "PASS", report["findings"])
+        self.assertEqual(report["summary"]["fail"], 0)
+        self.assertEqual(report["summary"]["warn"], 0)
+        self.assertEqual(report["visible_text_box_count"],
+                         report["text_trace_count"])
+
 
 if __name__ == "__main__":
     unittest.main()
 
 
 class WidthConversionTests(unittest.TestCase):
-    """`set -w` takes Origin-internal units, not points (2026 calibration)."""
+    """`set -w` takes Origin-internal units, not points (re-calibrated on
+    Origin 2026: line width in pt = w / 500, w = 700 -> 1.44 pt PDF stroke)."""
 
     def test_points_are_converted_to_native_units(self):
-        self.assertGreaterEqual(origin_api._width_native(1.8), 180)
-        self.assertLessEqual(origin_api._width_native(1.8), 220)
+        self.assertEqual(origin_api._width_native(1.4), 700)
+        self.assertEqual(origin_api._width_native(1.8), 900)
+        self.assertEqual(origin_api._width_native(2.0), 1000)
         self.assertGreater(origin_api._width_native(2.0),
                            origin_api._width_native(1.0))
 

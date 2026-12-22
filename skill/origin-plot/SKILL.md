@@ -26,7 +26,11 @@ visual verification.
    page name. `plot_type`: line/scatter/linesym/column/area/histogram/box/
    waterfall/bar/stackarea/stackbar; `errcol` adds Y error bars
 4. **Special plots**: 2-D fields -> `heatmap` (2-D grid array, or x/y/z triad
-   columns; style contour|heatmap); legends with swatches -> `legend_set`;
+   columns; style contour|heatmap; `label="Z"` + `template="Heat_Map_With_Labels"`
+   for annotated heatmaps; text X/Y columns give categorical axes), then
+   `heatmap_style` for palette / z range / explicit colour-band `levels` /
+   per-cell `label_form` / colour-bar (`Spectrum1`) settings; legends with
+   swatches -> `legend_set`;
    verified linear regression -> `fit_linear` (optionally `draw_to` a graph)
 5. **Style**: `graph_style(x_title, y_title, x_from, x_to, legend_text, frame="box")`
    for titles/ranges, then `publication_style(...)` for the journal look:
@@ -35,9 +39,11 @@ visual verification.
    setting is verified by LabTalk readback; **readback mismatch = not
    applied, retry or change method**.
    - `line_width_pt` is in POINTS; internally it is converted to Origin's
-     `set -w` units (≈118.8×pt − 18.8, calibrated on Origin 2026 against
-     measured PDF stroke widths). Raw values below ~120 are ignored by
-     Origin, so passing `width=1.6` used to produce hairline curves.
+     `set -w` units as `500 × pt` (re-calibrated on Origin 2026: `w=700`
+     reads back 1.4 pt and renders as a 1.44 pt PDF stroke).
+   - `page_width_cm` / `page_height_cm` set the page size (clears the
+     `page.kar` aspect lock and writes `page.width/height` in printer dots);
+     `box=0` removes the frame.
    - The four-sided frame is verified through `layer.x/y.opposite`
      (`layer.box` readback is unreliable/no-op on 2026).
    - `page.width/height` are NOT writable on 2026 (assignment collapses the

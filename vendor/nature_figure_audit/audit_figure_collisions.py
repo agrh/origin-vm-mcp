@@ -266,48 +266,97 @@ def extract_pdf_geometry(path: Path) -> list[PageGeometry]:
             geometry = PageGeometry(page=page_index, bbox=normalize_rect(tuple(page.rect)))
 
             trace_rows: list[TraceBox] = []
+            # Character origins of every trace, used to attach readable text
+            # from get_text("dict") to the right text-showing run.  Origin's
+            # PDF export emits one glyph / one run per character with font-
+            # metric bboxes that span the full line height, so PyMuPDF's dict
+            # "lines" are char fragments whose bboxes overlap each other --
+            # using them directly produced false text-text collisions (e.g. a
+            # single title reported as 3 overlapping boxes).  The traces from
+            # get_texttrace() are the real rendered runs with exact bboxes.
+            origin_grid: dict[tuple[int, int], list[tuple[float, float, int]]] = {}
             for trace_index, trace in enumerate(page.get_texttrace()):
-                text = _text_from_chars(trace.get("chars", ()))
+                chars = trace.get("chars", ())
+                text = _text_from_chars(chars)
                 if not text:
                     continue
                 trace_rows.append(
                     TraceBox(index=trace_index, text=text, bbox=normalize_rect(trace["bbox"]))
                 )
+                for char in chars:
+                    try:
+                        origin = char[2]
+                        ox, oy = float(origin[0]), float(origin[1])
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    origin_grid.setdefault((math.floor(ox), math.floor(oy)), []).append(
+                        (ox, oy, trace_index)
+                    )
             geometry.traces.extend(trace_rows)
 
+            def _nearest_trace(ox: float, oy: float, tolerance: float = 1.5) -> int | None:
+                best_index, best_dist = None, tolerance
+                for gx in (math.floor(ox) - 1, math.floor(ox), math.floor(ox) + 1):
+                    for gy in (math.floor(oy) - 1, math.floor(oy), math.floor(oy) + 1):
+                        for cx, cy, tidx in origin_grid.get((gx, gy), ()):
+                            dist = math.hypot(cx - ox, cy - oy)
+                            if dist <= best_dist:
+                                best_index, best_dist = tidx, dist
+                return best_index
+
             text_dict = page.get_text("dict")
-            text_index = 0
-            used_trace_indexes: set[int] = set()
+            accumulated: dict[int, list[str]] = {}
+            dangling: list[TextBox] = []
             for block in text_dict.get("blocks", []):
                 if block.get("type") != 0:
                     continue
                 for line in block.get("lines", []):
-                    spans = [span for span in line.get("spans", []) if span.get("text", "").strip()]
-                    if not spans:
-                        continue
-                    loose_bbox = union_rects(normalize_rect(span["bbox"]) for span in spans)
-                    if loose_bbox is None:
-                        continue
-                    matched_traces = [
-                        trace
-                        for trace in trace_rows
-                        if trace.index not in used_trace_indexes
-                        and rect_overlap_ratio(trace.bbox, loose_bbox) >= 0.3
-                    ]
-                    bbox = union_rects(trace.bbox for trace in matched_traces) or loose_bbox
-                    used_trace_indexes.update(trace.index for trace in matched_traces)
-                    text = "".join(span.get("text", "") for span in spans).strip()
-                    geometry.texts.append(TextBox(index=text_index, text=text, bbox=bbox))
-                    text_index += 1
+                    loose_parts: list[str] = []
+                    loose_rects: list[Rect] = []
+                    for span in line.get("spans", []):
+                        raw = span.get("text", "")
+                        if not raw.strip():
+                            continue
+                        origin = span.get("origin")
+                        if origin is None:
+                            bbox = normalize_rect(span["bbox"])
+                            origin = ((bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0)
+                        tidx = _nearest_trace(float(origin[0]), float(origin[1]))
+                        if tidx is not None:
+                            accumulated.setdefault(tidx, []).append(raw)
+                        else:
+                            loose_parts.append(raw)
+                            loose_rects.append(normalize_rect(span["bbox"]))
+                    if loose_rects:
+                        loose_bbox = union_rects(loose_rects)
+                        if loose_bbox is not None:
+                            dangling.append(
+                                TextBox(
+                                    index=-1,
+                                    text="".join(loose_parts).strip(),
+                                    bbox=loose_bbox,
+                                )
+                            )
 
+            def _clean(text: str) -> bool:
+                return bool(text) and all(
+                    ch.isprintable() or ch.isspace() for ch in text
+                ) and "\ufffd" not in text
+
+            text_index = 0
             for trace in trace_rows:
-                if trace.index in used_trace_indexes:
+                text = trace.text
+                pieces = accumulated.get(trace.index)
+                if pieces and not _clean(text):
+                    candidate = "".join(pieces).strip()
+                    if _clean(candidate):
+                        text = candidate
+                geometry.texts.append(TextBox(index=text_index, text=text, bbox=trace.bbox))
+                text_index += 1
+            for box in dangling:
+                if rect_intersection(box.bbox, geometry.bbox) is None:
                     continue
-                if rect_intersection(trace.bbox, geometry.bbox) is None:
-                    continue
-                geometry.texts.append(
-                    TextBox(index=text_index, text=trace.text, bbox=trace.bbox)
-                )
+                geometry.texts.append(TextBox(index=text_index, text=box.text, bbox=box.bbox))
                 text_index += 1
 
             for drawing_index, drawing in enumerate(page.get_drawings()):

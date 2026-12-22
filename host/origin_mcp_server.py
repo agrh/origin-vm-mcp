@@ -255,12 +255,51 @@ def graph_add_plot(book: str, graph: str, ycol: int, xcol: int = 1,
 
 @mcp.tool()
 def heatmap(data: list = None, book: str = None, xcol: int = 1,
-            ycol: int = 2, zcol: int = 3, style: str = "contour") -> str:
-    """2-D field plot: contour (default) or heatmap. EITHER pass `data` = a 2-D grid array (rows x cols; e.g. potential-energy surface, rate map, dose map) OR pass `book` + `xcol`/`ycol`/`zcol` naming the scan_x / scan_y / value triad columns of a worksheet (common 2-D parameter-scan output). Returns the graph page name."""
+            ycol: int = 2, zcol: int = 3, style: str = "contour",
+            label: str = None, template: str = None) -> str:
+    """2-D field plot: contour (default) or heatmap. EITHER pass `data` = a 2-D grid array (rows x cols; e.g. potential-energy surface, rate map, dose map) OR pass `book` + `xcol`/`ycol`/`zcol` naming the scan_x / scan_y / value triad columns of a worksheet (common 2-D parameter-scan output). Text X/Y columns become categorical axes (exact grid cells). `label` sets the data identifier drawn on the plot (e.g. "Z" shows the per-cell Z values), `template` selects an Origin graph template (e.g. "Heat_Map_With_Labels" for an annotated heatmap). Returns the graph page name."""
     return json.dumps(_require_ok(_call(
         "heatmap", {"data": data, "book": book, "xcol": xcol,
-                    "ycol": ycol, "zcol": zcol, "style": style})),
+                    "ycol": ycol, "zcol": zcol, "style": style,
+                    "label": label, "template": template})),
         ensure_ascii=False)
+
+
+@mcp.tool()
+def heatmap_style(graph: str = None, palette: str = None,
+                  zmin: float = None, zmax: float = None,
+                  levels: list = None, label_form: str = None,
+                  label_size: float = None, colorbar_title: str = None,
+                  colorbar_label_size: float = None,
+                  colorbar_digits: int = None,
+                  colorbar_tick_from: float = None,
+                  colorbar_tick_to: float = None,
+                  colorbar_tick_inc: float = None,
+                  colorbar_tick_first: str = None,
+                  colorbar_barthick: float = None,
+                  colorbar_lgap: float = None,
+                  colorbar_left: float = None,
+                  colorbar_top: float = None,
+                  colorbar_width: float = None,
+                  colorbar_height: float = None) -> str:
+    """Style a 2-D field (heatmap/contour) graph; every value is verified by LabTalk readback. `palette` = .pal file (host path, guest path or palette name); `zmin`/`zmax` = colour-scale range; `levels` = explicit colour-band boundary Z values (numColors = len(levels)-1; with a plain palette this gives non-linear colour mappings such as matplotlib TwoSlopeNorm); `label_form` = custom per-cell label format string e.g. "$(z, .3)"; `label_size` = label font pt; colorbar_* control the Origin Spectrum1 colour scale (title, label size, decimals, custom ticks, bar thickness/gap/geometry)."""
+    params = {k: v for k, v in dict(
+        graph=graph, palette=palette, zmin=zmin, zmax=zmax, levels=levels,
+        label_form=label_form, label_size=label_size,
+        colorbar_title=colorbar_title,
+        colorbar_label_size=colorbar_label_size,
+        colorbar_digits=colorbar_digits,
+        colorbar_tick_from=colorbar_tick_from,
+        colorbar_tick_to=colorbar_tick_to,
+        colorbar_tick_inc=colorbar_tick_inc,
+        colorbar_tick_first=colorbar_tick_first,
+        colorbar_barthick=colorbar_barthick,
+        colorbar_lgap=colorbar_lgap,
+        colorbar_left=colorbar_left, colorbar_top=colorbar_top,
+        colorbar_width=colorbar_width,
+        colorbar_height=colorbar_height).items() if v is not None}
+    return json.dumps(_require_ok(_call("heatmap_style", params)),
+                      ensure_ascii=False)
 
 
 @mcp.tool()
@@ -318,14 +357,17 @@ def publication_style(graph: str = None, title_size_pt: float = None,
                       tick_size_pt: float = None, legend_size_pt: float = None,
                       line_width_pt: float = None, x_tick_inc: float = None,
                       y_tick_inc: float = None, x_minor_ticks: int = None,
-                      y_minor_ticks: int = None, box: int = 1) -> str:
-    """Apply a journal-figure style in ONE call: axis-title / tick / legend font sizes (pt), major & minor tick steps, per-plot line width in POINTS (converted to Origin's internal `set -w` units), four-sided frame. Page size is left at Origin's default (page.width/height are not writable on 2026). Every value is read back and returned."""
+                      y_minor_ticks: int = None, box: int = 1,
+                      page_width_cm: float = None,
+                      page_height_cm: float = None) -> str:
+    """Apply a journal-figure style in ONE call: axis-title / tick / legend font sizes (pt), major & minor tick steps, per-plot line width in POINTS (converted to Origin's internal `set -w` units), four-sided frame (box=0 removes the frame), optional page size in cm (unlocks the page aspect ratio via page.kar=0 and sets page.width/height in printer dots). Every value is read back and returned."""
     params = {k: v for k, v in dict(
         graph=graph, title_size_pt=title_size_pt, tick_size_pt=tick_size_pt,
         legend_size_pt=legend_size_pt, line_width_pt=line_width_pt,
         x_tick_inc=x_tick_inc, y_tick_inc=y_tick_inc,
         x_minor_ticks=x_minor_ticks, y_minor_ticks=y_minor_ticks,
-        box=box).items() if v is not None}
+        box=box, page_width_cm=page_width_cm,
+        page_height_cm=page_height_cm).items() if v is not None}
     return json.dumps(_require_ok(_call("publication_style", params)),
                       ensure_ascii=False)
 

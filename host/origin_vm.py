@@ -75,13 +75,14 @@ def deploy():
         "taskkill /F /IM python.exe >nul 2>&1 & "
         "taskkill /F /IM pythonw.exe >nul 2>&1 & exit 0"))
     import time
-    time.sleep(2)
+    # give Windows time to release the script + port before overwriting
+    time.sleep(4)
     print(guest_exec(
         'copy /y "\\\\Mac\\Home\\Downloads\\origin-mcp-bootstrap\\origin_api.py" '
-        'C:\\OriginProbe\\origin_api.py >nul & '
+        'C:\\OriginProbe\\origin_api.py & '
         'C:\\Tools\\Python312\\python.exe -m py_compile C:\\OriginProbe\\origin_api.py & '
         'schtasks /run /tn OriginAPI'))
-    for _ in range(10):
+    for _ in range(20):
         time.sleep(2)
         h = health()
         if "status" in h:

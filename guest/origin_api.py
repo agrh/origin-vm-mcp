@@ -939,13 +939,16 @@ def _active_layer_nplots(eng, cap=300):
 
 
 # `set <dataset> -w` does NOT take points: it takes Origin's internal line
-# width units. Calibrated on Origin 2026 by measuring the stroke width of the
-# exported PDF (PyMuPDF) as a function of the value passed to -w:
-#     stroke_pt = 0.00842 * w + 0.158   ->   w = 118.8 * pt - 18.8
-# Values below ~120 are ignored by Origin (the curve keeps the theme width),
-# which is why passing 1.6/2.0 "pt" produced hair-thin lines.
-_WIDTH_UNITS_PER_PT = 118.8
-_WIDTH_OFFSET = 18.8
+# width units. Re-calibrated on Origin 2026 (2026-12-22) by reading back
+# `layer.plotN.line.width` (points) and measuring the exported PDF stroke
+# width (PyMuPDF) as a function of the value passed to -w on line plots:
+#     w = 400 -> 0.8 pt (PDF stroke 0.72 pt)
+#     w = 700 -> 1.4 pt (PDF stroke 1.44 pt)
+#     w = 800 -> 1.6 pt (PDF stroke 1.68 pt)
+# i.e. line width (pt) = w / 500 exactly.  The previous calibration
+# (w = 118.8 * pt - 18.8) produced a hairline (PDF stroke 0.0 pt) for a
+# requested 1.4 pt line and 0.48 pt for a requested 2 pt line.
+_WIDTH_UNITS_PER_PT = 500.0
 
 
 def _width_native(pt):
@@ -956,7 +959,7 @@ def _width_native(pt):
         return None
     if pt <= 0:
         return None
-    return max(1, int(round(_WIDTH_UNITS_PER_PT * pt - _WIDTH_OFFSET)))
+    return max(1, int(round(_WIDTH_UNITS_PER_PT * pt)))
 
 
 def _style_dataset(eng, ds, rgb, width):
@@ -1344,9 +1347,21 @@ def op_graph_style(params):
             applied.append("layer.box")
             readback["layer.box"] = str(_set_four_sided_frame(eng))
         else:
-            eng.app.Execute("layer.box = 0;")
-            applied.append("layer.box")
-            readback["layer.box"] = str(eng.app.LTVar("layer.box"))
+            # `layer.box = 0` alone leaves the opposite-axis lines of
+            # template graphs (e.g. heatmaps) visible; the 2026 build draws
+            # the frame through the opposite-axis / showAxes switches, so
+            # clear all of them (labels stay visible via showLabels).
+            eng.app.Execute("layer.box = 0; layer.x.opposite = 0; "
+                            "layer.y.opposite = 0; layer.x.showAxes = 0; "
+                            "layer.y.showAxes = 0; "
+                            "layer.x.showLabels = 1; layer.y.showLabels = 1;")
+            applied.append("frame=none")
+            for key in ("layer.x.opposite", "layer.y.opposite",
+                        "layer.x.showAxes", "layer.y.showAxes"):
+                try:
+                    readback[key] = str(eng.app.LTVar(key))
+                except Exception as exc:                   # noqa: BLE001
+                    readback[key] = "readback err: %s" % str(exc)[:60]
         if "x_title" in params:
             eng.app.Execute('xb.text$ = "%s";' % params["x_title"].replace('"', ""))
             applied.append("xb.text$")
@@ -1434,21 +1449,43 @@ def op_publication_style(params):
                 except Exception as exc:
                     readback[var] = "readback err: %s" % str(exc)[:60]
 
-        # NOTE (2026-12): `page.width/height` are NOT writable on the deployed
-        # Origin 2026 build -- assigning them collapses the page to ~2x2 pt
-        # (verified: page.width=18 -> exported PDF 2 x 2 pts). The default
-        # page (772 x 548 pt = 10.7 x 7.6 in) is already large enough for a
-        # 600-dpi figure, so sizing is skipped and reported instead of
-        # corrupting the page.
+        # Page size (2026 fix): `page.width`/`page.height` are in PRINTER DOTS
+        # (inches * page.resx / page.resy) and the page keeps its aspect ratio
+        # unless `page.kar = 0` is set first -- assigning a small number like
+        # 18 directly collapsed the page to 18 dots, which is why this used to
+        # be skipped.  With kar=0 and dots-based values it works and reads
+        # back exactly.
         if params.get("page_width_cm") or params.get("page_height_cm"):
-            readback["page_size"] = "unchanged (page.width/height not writable on this build)"
-        if params.get("box", 1):
-            eng.app.Execute("layer.box = 1;")
+            eng.app.Execute("page.kar = 0;")
+            applied.append("page.kar=0")
+            if params.get("page_width_cm"):
+                inches = float(params["page_width_cm"]) / 2.54
+                eng.app.Execute("page.width = %.6f * page.resx;" % inches)
+                applied.append("page.width")
+            if params.get("page_height_cm"):
+                inches = float(params["page_height_cm"]) / 2.54
+                eng.app.Execute("page.height = %.6f * page.resy;" % inches)
+                applied.append("page.height")
             try:
-                readback["layer.box"] = float(eng.app.LTVar("layer.box"))
-            except Exception:
-                readback["layer.box"] = "unreadable"
+                resx = float(eng.app.LTVar("page.resx")) or 1.0
+                resy = float(eng.app.LTVar("page.resy")) or 1.0
+                w = float(eng.app.LTVar("page.width"))
+                h = float(eng.app.LTVar("page.height"))
+                readback["page_size_pt"] = [round(w * 72.0 / resx, 2),
+                                            round(h * 72.0 / resy, 2)]
+                readback["page_size_cm"] = [round(w / resx * 2.54, 3),
+                                            round(h / resy * 2.54, 3)]
+            except Exception as exc:                       # noqa: BLE001
+                readback["page_size"] = "readback err: %s" % str(exc)[:60]
+        if params.get("box", 1):
+            _set_four_sided_frame(eng)
             applied.append("layer.box")
+        else:
+            eng.app.Execute("layer.box = 0; layer.x.opposite = 0; "
+                            "layer.y.opposite = 0; layer.x.showAxes = 0; "
+                            "layer.y.showAxes = 0; "
+                            "layer.x.showLabels = 1; layer.y.showLabels = 1;")
+            applied.append("frame=none")
         for key, var in (("title_size_pt", "xb.fsize"), ("title_size_pt", "yl.fsize"),
                          ("tick_size_pt", "layer.x.label.pt"),
                          ("tick_size_pt", "layer.y.label.pt"),
@@ -1740,6 +1777,8 @@ def op_heatmap(params):
     zcol = int(params.get("zcol", 3))
     style = params.get("style", "contour")     # contour | heatmap
     grid = params.get("data")                  # optional 2-D array
+    label = params.get("label")                # data identifier, e.g. "Z"
+    template = params.get("template")          # e.g. "Heat_Map_With_Labels"
 
     def work(eng):
         src = book
@@ -1771,12 +1810,217 @@ def op_heatmap(params):
             raise RuntimeError("worksheet not found: %s" % src)
         ws.Activate()
         xf = "plot_heatmapxyz" if style == "heatmap" else "plotxyz"
-        rc = eng.app.Execute("%s iz:=(%d,%d,%d);" % (xf, cx, cy, cz))
+        cmd = "%s iz:=(%d,%d,%d)" % (xf, cx, cy, cz)
+        if label:
+            # cell/contour data identifier (e.g. "Z" = Z values, shows the
+            # per-cell values when the template enables labels)
+            cmd += ' label:="%s"' % str(label).replace('"', "")
+        if template:
+            tname = os.path.basename(str(template))
+            if tname.lower().endswith(".otpu"):
+                tname = tname[:-5]
+            cmd += ' template:="%s"' % tname.replace('"', "")
+        rc = eng.app.Execute(cmd + ";")
         time.sleep(1.0)                        # async: %H/readbacks follow
         gname = str(eng.app.LTStr("%H"))
         nplots = _active_layer_nplots(eng)
         return {"graph": gname, "style": style, "op_rc": bool(rc),
-                "nplots": nplots, "source_book": src}
+                "nplots": nplots, "source_book": src,
+                "label": label, "template": template}
+    return _run(work)
+
+
+def _palette_path(p):
+    """Resolve a palette spec for layer.cmap.load(): host paths under
+    /Users/<user> are mapped to C:/Mac/Home/... (forward slashes work with
+    Origin's loader; backslash-escaped LabTalk strings do not), guest paths
+    get forward slashes, bare palette names are passed through."""
+    p = str(p)
+    if p.startswith("/"):
+        gp = to_guest_path(p)
+    else:
+        gp = p
+    if gp.lower().startswith("\\\\mac\\home"):
+        gp = "C:/Mac/Home" + gp[len("\\\\Mac\\Home"):].replace("\\", "/")
+    elif "\\" in gp:
+        gp = gp.replace("\\", "/")
+    return gp
+
+
+def op_heatmap_style(params):
+    """Style a 2-D field (heatmap / contour) graph, every value verified by
+    LabTalk readback:
+      palette         palette file (host path, guest path or palette name)
+      zmin, zmax      colour-scale range
+      levels          explicit colour-band boundary Z values (list); with a
+                      plain palette this gives a non-linear colour mapping
+                      (e.g. matplotlib TwoSlopeNorm via inverse-transformed
+                      boundaries) -- numColors = len(levels) - 1
+      label_form      custom format string for the per-cell Z labels, e.g.
+                      "$(z, .3)" (Escaped literally; no $() evaluation)
+      label_size      heatmap label font size (pt)
+      colorbar_*      Spectrum1 colour-scale controls: title, label_size,
+                      digits, tick_from/tick_to/tick_inc/tick_first, barthick,
+                      lgap, left, top, width, height
+    """
+    graph = params.get("graph")
+    palette = params.get("palette")
+    zmin = params.get("zmin")
+    zmax = params.get("zmax")
+    levels = params.get("levels")
+    label_form = params.get("label_form")
+    label_size = params.get("label_size")
+    cb_title = params.get("colorbar_title")
+    cb_size = params.get("colorbar_label_size")
+    cb_digits = params.get("colorbar_digits")
+    cb_from = params.get("colorbar_tick_from")
+    cb_to = params.get("colorbar_tick_to")
+    cb_inc = params.get("colorbar_tick_inc")
+    cb_first = params.get("colorbar_tick_first")
+    # width/height first: resizing Spectrum1 re-centres the object around its
+    # old centre, so left/top must be applied AFTER the size is final.
+    cb_props = (("barthick", params.get("colorbar_barthick")),
+                ("lgap", params.get("colorbar_lgap")),
+                ("width", params.get("colorbar_width")),
+                ("height", params.get("colorbar_height")),
+                ("left", params.get("colorbar_left")),
+                ("top", params.get("colorbar_top")))
+
+    def _rb(eng, key, kind):
+        try:
+            return (str(eng.app.LTStr(key)) if kind == "str"
+                    else float(eng.app.LTVar(key)))
+        except Exception as exc:                       # noqa: BLE001
+            return "readback err: %s" % str(exc)[:60]
+
+    def work(eng):
+        if graph:
+            eng.app.Execute("win -a %s;" % graph)
+        gname = str(eng.app.LTStr("%H"))
+        applied = []
+        cmap_changed = False
+        if palette is not None:
+            ppath = _palette_path(palette)
+            # Load twice: the first load on a freshly created heatmap only
+            # registers the palette name (colours keep the template palette
+            # until a subsequent load/update on Origin 2026); the second load
+            # actually binds the colours.
+            for _ in range(2):
+                eng.app.Execute('layer.cmap.load("%s");' % ppath.replace('"', ""))
+                time.sleep(0.3)
+            applied.append("layer.cmap.load(%s)" % ppath)
+            cmap_changed = True
+        if zmin is not None:
+            eng.app.Execute("layer.cmap.zmin = %r;" % float(zmin))
+            applied.append("layer.cmap.zmin")
+            cmap_changed = True
+        if zmax is not None:
+            eng.app.Execute("layer.cmap.zmax = %r;" % float(zmax))
+            applied.append("layer.cmap.zmax")
+            cmap_changed = True
+        nlev = None
+        lev = [float(v) for v in levels] if levels else None
+        if lev:
+            nlev = len(lev) - 1
+            eng.app.Execute("layer.cmap.numMinorLevels = 0; "
+                            "layer.cmap.numMajorLevels = %d;" % nlev)
+            applied.append("layer.cmap.numMajorLevels=%d" % nlev)
+            cmap_changed = True
+        if cmap_changed:
+            eng.app.Execute("layer.cmap.setLevels(1);")
+        if lev:
+            # setZLevels() reads the boundaries from a dataset: stage them in
+            # a temp worksheet, apply, then close it again.
+            eng.app.Execute("win -t data;")
+            tbook = str(eng.app.LTStr("%H"))
+            ok = eng.app.PutWorksheet(tbook, [[v] for v in lev], 0, 0)
+            if not ok:
+                raise RuntimeError("PutWorksheet failed staging the levels")
+            eng.app.Execute("win -a %s;" % gname)
+            eng.app.Execute("range __rlev = [%s]1!1; "
+                            "layer.cmap.setZLevels(__rlev, 0);" % tbook)
+            applied.append("layer.cmap.setZLevels(%d levels)" % len(lev))
+            try:
+                eng.app.Execute("win -c %s;" % tbook)
+            except Exception:                              # noqa: BLE001
+                pass
+            eng.app.Execute("win -a %s;" % gname)
+        if cmap_changed:
+            eng.app.Execute("layer.cmap.updateScale();")
+        if palette is not None:
+            # Level rebuilds (setLevels / setZLevels) on a freshly created
+            # heatmap drop the palette's colour binding (the name stays, the
+            # cells keep the template palette).  Re-loading the palette AFTER
+            # the levels are final binds the colours; the custom levels are
+            # kept (verified: z1..zN unchanged, cell colours = palette).
+            eng.app.Execute('layer.cmap.load("%s");' % ppath.replace('"', ""))
+            eng.app.Execute("layer.cmap.updateScale();")
+            applied.append("layer.cmap.load(re-bind after levels)")
+        if label_form is not None:
+            # <[<...>]> literal string: prevents $(z) evaluation by LabTalk
+            lit = str(label_form).replace(">]>", ">] >")
+            eng.app.Execute("layer.plot1.label.form$ = <[<%s>]>;" % lit)
+            applied.append("layer.plot1.label.form$")
+        if label_size is not None:
+            eng.app.Execute("layer.plot1.label.fsize = %r;" % float(label_size))
+            applied.append("layer.plot1.label.fsize")
+        if cb_title is not None:
+            if str(cb_title) == "":
+                eng.app.Execute("Spectrum1.title = 0;")
+            else:
+                eng.app.Execute('Spectrum1.title = 1; Spectrum1.title$ = "%s";'
+                                % str(cb_title).replace('"', ""))
+            applied.append("Spectrum1.title")
+        if cb_size is not None:
+            eng.app.Execute("Spectrum1.labels.fsize = %r;" % float(cb_size))
+            applied.append("Spectrum1.labels.fsize")
+        if cb_digits is not None:
+            eng.app.Execute("Spectrum1.labels.autodisp = 0; "
+                            "Spectrum1.labels.numdisp = 1; "
+                            "Spectrum1.labels.decplaces = %d;"
+                            % int(cb_digits))
+            applied.append("Spectrum1.labels.decplaces")
+        if cb_from is not None or cb_to is not None or cb_inc is not None \
+                or cb_first is not None:
+            eng.app.Execute("Spectrum1.levels.major = 3;")
+            if cb_from is not None:
+                eng.app.Execute("Spectrum1.levels.from = %r;" % float(cb_from))
+            if cb_to is not None:
+                eng.app.Execute("Spectrum1.levels.to = %r;" % float(cb_to))
+            if cb_inc is not None:
+                eng.app.Execute('Spectrum1.levels.inc = 1; '
+                                'Spectrum1.levels.inc$ = "%s";' % cb_inc)
+            if cb_first is not None:
+                eng.app.Execute('Spectrum1.levels.firsttick = 1; '
+                                'Spectrum1.levels.firsttick$ = "%s";' % cb_first)
+            applied.append("Spectrum1.levels(custom)")
+        for prop, val in cb_props:
+            if val is not None:
+                eng.app.Execute("Spectrum1.%s = %r;" % (prop, float(val)))
+                applied.append("Spectrum1.%s" % prop)
+        eng.app.Execute("doc -uw;")
+        rd = {}
+        for key, kind in (
+                ("layer.cmap.palette$", "str"), ("layer.cmap.zmin", "num"),
+                ("layer.cmap.zmax", "num"), ("layer.cmap.numColors", "num"),
+                ("layer.cmap.z1", "num"), ("layer.cmap.z2", "num"),
+                ("layer.cmap.z128", "num"),
+                ("layer.plot1.label.form$", "str"),
+                ("layer.plot1.label.fsize", "num"),
+                ("Spectrum1.title", "num"), ("Spectrum1.labels.fsize", "num"),
+                ("Spectrum1.labels.decplaces", "num"),
+                ("Spectrum1.levels.inc$", "str"),
+                ("Spectrum1.levels.firsttick$", "str"),
+                ("Spectrum1.barthick", "num"), ("Spectrum1.lgap", "num"),
+                ("Spectrum1.left", "num"), ("Spectrum1.top", "num"),
+                ("Spectrum1.width", "num"), ("Spectrum1.height", "num")):
+            if key.startswith("Spectrum1") and not any(
+                    k.startswith("Spectrum1") for k in applied):
+                continue
+            rd[key] = _rb(eng, key, kind)
+        if nlev:
+            rd["layer.cmap.zN"] = _rb(eng, "layer.cmap.z%d" % nlev, "num")
+        return {"graph": gname, "applied": applied, "readback": rd}
     return _run(work)
 
 
@@ -1907,6 +2151,7 @@ OPS = {
     "project_inventory": op_project_inventory,
     "graph_export_all": op_graph_export_all,
     "heatmap": op_heatmap,
+    "heatmap_style": op_heatmap_style,
     "fit_linear": op_fit_linear,
     "graph_add_plot": op_graph_add_plot,
     "graph_merge": op_graph_merge,

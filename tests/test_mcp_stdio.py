@@ -32,7 +32,7 @@ async def main():
                         "graph_create", "graph_add_plot", "graph_style",
                         "publication_style",
                         "graph_export", "graph_plots", "graph_inspect",
-                        "figure_audit", "legend_set", "heatmap", "fit_linear", "graph_merge",
+                        "figure_audit", "legend_set", "heatmap", "heatmap_style", "fit_linear", "graph_merge",
                         "placeholder_panel", "page_delete", "labtalk"}
             missing = expected - set(names)
             assert not missing, "tools missing from registration: %s" % missing

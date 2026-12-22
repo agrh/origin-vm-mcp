@@ -209,10 +209,11 @@ startup_timeout_sec = 60
 | `worksheet_stats` | 列级统计（n/数值/文本/min/max/mean），走 COM 读取——损坏工程上安全（LabTalk `stat` 会崩 Origin） |
 | `graph_create` | 绘制列；`plot_type` line/scatter/linesym/column/area/histogram/box/waterfall/bar/stackarea/stackbar；`errcol` 给曲线加 Y 误差棒；多列自动 group plot（内置彩色循环），显式 `colors` 时逐线上色 |
 | `graph_add_plot` | 向已有图页追加曲线（`errcol` 同样支持） |
-| `heatmap` | 二维场图：等高线/热图——直接传二维网格数组，或传工作表的 x/y/z 三列（二维参数扫描的常见输出） |
+| `heatmap` | 二维场图：等高线/热图——直接传二维网格数组，或传工作表的 x/y/z 三列（二维参数扫描的常见输出）。文本 X/Y 列会成为分类轴（精确网格单元）；`label` 设置图上标注的数据标识（如 `"Z"`），`template` 选择 Origin 图模板（如 `Heat_Map_With_Labels` 生成带数值标注的热图） |
+| `heatmap_style` | 设置热图/等高线样式：`palette`（.pal 文件）、`zmin`/`zmax`、显式色带边界 `levels`（非线性色标，如 matplotlib TwoSlopeNorm）、单元格标注 `label_form`/`label_size`，以及 Origin `Spectrum1` 色标控制（标题、字号/小数位、自定义刻度、色条宽度/间距/位置）；全部回读校验 |
 | `fit_linear` | 闭式线性回归（返回 slope/intercept/r²/n，可用 `x_from`/`x_to` 限定区间，如 Arrhenius 高温段）；`draw_to` 把拟合线画进已有图页（≥5 行补齐书，避免保存后不渲染） |
 | `graph_style` | 四边框（`frame="box"`，默认）、轴标题、范围、图例——每项设置都经 **LabTalk 回读验证** |
-| `publication_style` | 一次调用完成期刊风格：轴标题/刻度/图例字号、主次刻度间隔、逐曲线线宽（**单位 point**，内部换算为 Origin `set -w` 单位）、四边框；全部回读校验 |
+| `publication_style` | 一次调用完成期刊风格：轴标题/刻度/图例字号、主次刻度间隔、逐曲线线宽（**单位 point**，内部换算为 Origin `set -w` 单位）、四边框（`box=0` 去除边框）、可选 `page_width_cm`/`page_height_cm`（解除 `page.kar` 比例锁定并在 printer dots 下设置 `page.width/height`）；全部回读校验 |
 | `graph_export` | PNG 内嵌返回 + pdf/tif；**真 600 dpi**（Origin 导出矢量 PDF，宿主机用 `pdftoppm` 栅格化）；`out_dir` 必须在 `/Users/<user>` 下；`blank_check` 之外新增**最终 PDF 碰撞审计**（文字/文字、文字/曲线、文字/边框、越界）。失败默认阻止交付并写 overlay PDF；`allow_failed_audit=True` 仅用于调试 |
 | `figure_audit` | 用 vendored Apache-2.0 检查器审计任意最终 PDF；可写 overlay；strict 模式把 WARN 也视为阻断 |
 | `graph_plots` | 列出图页的 dataplot（序号+数据集名）——建图/追加/保存重开后的在图校验 |
@@ -227,7 +228,7 @@ startup_timeout_sec = 60
 
 导出默认 **600 dpi PNG**：Origin 先导出矢量 PDF，宿主机再用 `pdftoppm` 栅格化，像素是真正的 600 dpi（不是位图放大）。`dpi=0` 保留原生，或选 `pdf`/`tif`。
 
-线宽统一用 **point** 传（`width=` / `line_width_pt=`），内部换算成 Origin 的 `set -w` 单位（≈118.8×pt − 18.8，在 Origin 2026 上按导出 PDF 的实际描边宽度标定）；小于约 120 的原始值 Origin 会忽略。
+线宽统一用 **point** 传（`width=` / `line_width_pt=`），内部按 `500 × pt` 换算成 Origin 的 `set -w` 单位（在 Origin 2026 上按 `layer.plotN.line.width` 回读与导出 PDF 描边宽度重新标定：`w=700 → 1.4 pt → 1.44 pt` 描边）。
 
 ## 实战示例
 

@@ -216,10 +216,11 @@ The host server reads `ORIGIN_VM_URL` (default `http://10.211.55.3:8765`) and `O
 | `worksheet_stats` | per-column n/numeric/text/min/max/mean via COM (safe on damaged projects; LabTalk `stat` can crash Origin) |
 | `graph_create` | plot columns; `plot_type` line/scatter/linesym/column/area/histogram/box/waterfall/bar/stackarea/stackbar; `errcol` adds Y error bars; `colors` NPG palette; `width` in pt |
 | `graph_add_plot` | append a curve to an existing page (`errcol` supported) |
-| `heatmap` | 2-D field plot: contour/heatmap — from a 2-D grid array directly, or from scan_x/scan_y/value triad columns of a worksheet (the common 2-D parameter-scan output) |
+| `heatmap` | 2-D field plot: contour/heatmap — from a 2-D grid array directly, or from scan_x/scan_y/value triad columns of a worksheet (the common 2-D parameter-scan output). Text X/Y columns become categorical axes (exact cells). `label` sets the data identifier drawn on the plot (e.g. `"Z"`), `template` selects an Origin graph template (e.g. `Heat_Map_With_Labels` for an annotated heatmap) |
+| `heatmap_style` | style a heatmap/contour: `palette` (.pal file), `zmin`/`zmax`, explicit colour-band `levels` (non-linear colormaps, e.g. matplotlib TwoSlopeNorm), per-cell `label_form`/`label_size`, and Origin `Spectrum1` colour-bar controls (title, label size/decimals, custom tick from/to/inc/first, barthick, lgap, geometry); every value read back |
 | `fit_linear` | closed-form linear regression (returns slope/intercept/r²/n; `x_from`/`x_to` restrict the range, e.g. Arrhenius branch); `draw_to` appends the fit line to an existing graph (>=5-row padded book — 2-row books never render after save/reopen) |
 | `graph_style` | four-sided frame (`frame="box"`, default), axis titles, ranges, legend — every setting is **verified by LabTalk readback** |
-| `publication_style` | one-call journal look: axis-title / tick / legend font sizes, major & minor tick steps, per-plot line width in **points** (converted to Origin's internal `set -w` units), four-sided frame; every value read back |
+| `publication_style` | one-call journal look: axis-title / tick / legend font sizes, major & minor tick steps, per-plot line width in **points** (converted to Origin's internal `set -w` units), four-sided frame (`box=0` removes it), optional `page_width_cm`/`page_height_cm` (unlocks `page.kar` and sets `page.width/height` in printer dots); every value read back |
 | `graph_export` | PNG inline + pdf/tif; **true 600 dpi** (vector PDF exported from Origin, rasterised with `pdftoppm` on the host); `out_dir` must live under `/Users/<user>`; `blank_check` plus a **final PDF collision audit** (text/text, text/curve, text/frame, clipping). Failed audits block delivery and write an overlay PDF; `allow_failed_audit=True` is debugging-only |
 | `figure_audit` | audit any final PDF with the vendored Apache-2.0 collision checker; optional overlay PDF; strict mode blocks WARN |
 | `graph_plots` | list a graph's dataplots (index + dataset name) — verify plots exist after create/append/save+reopen |
@@ -234,7 +235,7 @@ Colors follow the **NPG / Nature palette** by default (`npg_red #E64B35, npg_cya
 
 Exports default to **600 dpi PNG**: Origin renders vector PDF and the host rasterises it with `pdftoppm`, so the bitmap carries real 600-dpi resolution (no LANCZOS up-scaling). Pass `dpi=0` for the native raster or choose `pdf`/`tif`.
 
-Line widths are given in **points** (`width=` / `line_width_pt=`); internally they are converted to Origin's `set -w` units (≈118.8×pt − 18.8, calibrated on Origin 2026 against measured PDF stroke widths) — raw values below ~120 are ignored by Origin.
+Line widths are given in **points** (`width=` / `line_width_pt=`); internally they are converted to Origin's `set -w` units as `500 × pt` (re-calibrated on Origin 2026 against `layer.plotN.line.width` readback and measured PDF stroke widths: `w=700 → 1.4 pt → 1.44 pt stroke`).
 
 ## Worked example
 
@@ -276,6 +277,7 @@ any of them silently produces empty or unstyled files:
 - **Page creation**: the first curve must be a plain `plotxy iy:=…`
   (it creates the page). `ogl:=[Name]1!` onto a nonexistent page name
   builds a transient page whose plots do not survive `Save()`.
+- **Heatmap colour maps**: appending any dataplot to a heatmap graph (`graph_add_plot` / `plotxy ogl:=`) resets its colour-map levels to the data min/max; append overlays first and apply `heatmap_style` (palette, z range, `levels`, labels, colour bar) LAST. A fresh template heatmap also needs the palette re-loaded after the band levels are rebuilt (`heatmap_style` does this).
 - **Appends**: `plotxy … ogl:=[Graph1]1!` onto an existing page is safe
   and persists, but can fail silently under rapid bridge calls — verify
   each append landed (e.g. count `\l(n)` entries in the default
