@@ -186,6 +186,36 @@ def segment_intersects_rect(segment: Segment, rect: Rect) -> bool:
     return True
 
 
+def segment_interior_length(segment: Segment, rect: Rect) -> float:
+    """Length of the segment part lying strictly inside the rect interior
+    (Liang-Barsky clip).
+
+    A segment that merely ENDS on the rect boundary clips to zero length.
+    That distinction matters for text-stroke checks: legend swatch lines
+    end exactly at the glyph bbox edge, which is a touch between neighbours,
+    not a crossing -- while a stroke that passes THROUGH the text clips to
+    the full chord length."""
+    (x0, y0), (x1, y1) = segment
+    dx = x1 - x0
+    dy = y1 - y0
+    p = (-dx, dx, -dy, dy)
+    q = (x0 - rect[0], rect[2] - x0, y0 - rect[1], rect[3] - y0)
+    lower, upper = 0.0, 1.0
+    for denominator, numerator in zip(p, q):
+        if abs(denominator) < 1e-12:
+            if numerator < 0:
+                return 0.0
+            continue
+        ratio = numerator / denominator
+        if denominator < 0:
+            lower = max(lower, ratio)
+        else:
+            upper = min(upper, ratio)
+        if lower > upper:
+            return 0.0
+    return max(0.0, (upper - lower) * math.hypot(dx, dy))
+
+
 def cubic_segments(points: Sequence[Point], steps: int = 16) -> list[Segment]:
     if len(points) != 4:
         return []
@@ -278,8 +308,12 @@ def extract_pdf_geometry(path: Path) -> list[PageGeometry]:
             for trace_index, trace in enumerate(page.get_texttrace()):
                 chars = trace.get("chars", ())
                 text = _text_from_chars(chars)
-                if not text:
+                if not chars:
                     continue
+                # Whitespace-only runs (e.g. the swatch-side blank glyph of
+                # Origin legends) carry no ink, but their char origins must
+                # stay in the matching grid: dropping the trace made the
+                # following dict spans dangle into bloated phantom texts.
                 trace_rows.append(
                     TraceBox(index=trace_index, text=text, bbox=normalize_rect(trace["bbox"]))
                 )
@@ -318,15 +352,35 @@ def extract_pdf_geometry(path: Path) -> list[PageGeometry]:
                         if not raw.strip():
                             continue
                         origin = span.get("origin")
-                        if origin is None:
-                            bbox = normalize_rect(span["bbox"])
-                            origin = ((bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0)
-                        tidx = _nearest_trace(float(origin[0]), float(origin[1]))
+                        span_rect = normalize_rect(span["bbox"])
+                        tidx = None
+                        if origin is not None:
+                            tidx = _nearest_trace(float(origin[0]), float(origin[1]))
+                        else:
+                            # Origin's legend/label runs carry bloated
+                            # line-height metric bboxes and no span origin;
+                            # the old bbox-center fallback missed the trace
+                            # origins, turning each such span into a DANGLING
+                            # duplicate whose bloated box then collided with
+                            # the legend frame / swatch strokes (false
+                            # text-stroke FAILs on any bordered legend).
+                            # Attach the span to the trace it spatially
+                            # contains -- the trace's tight glyph bbox lies
+                            # inside the bloated span box -- and dangle only
+                            # when nothing contains it.
+                            best_cover = 0.5
+                            for tr in trace_rows:
+                                inter = rect_intersection(span_rect, tr.bbox)
+                                if inter is None:
+                                    continue
+                                cover = rect_area(inter) / max(rect_area(tr.bbox), 1e-9)
+                                if cover > best_cover:
+                                    best_cover, tidx = cover, tr.index
                         if tidx is not None:
                             accumulated.setdefault(tidx, []).append(raw)
                         else:
                             loose_parts.append(raw)
-                            loose_rects.append(normalize_rect(span["bbox"]))
+                            loose_rects.append(span_rect)
                     if loose_rects:
                         loose_bbox = union_rects(loose_rects)
                         if loose_bbox is not None:
@@ -351,6 +405,8 @@ def extract_pdf_geometry(path: Path) -> list[PageGeometry]:
                     candidate = "".join(pieces).strip()
                     if _clean(candidate):
                         text = candidate
+                if not text.strip():
+                    continue            # whitespace-only runs carry no ink
                 geometry.texts.append(TextBox(index=text_index, text=text, bbox=trace.bbox))
                 text_index += 1
             for box in dangling:
@@ -461,7 +517,13 @@ def audit_page_geometry(
             expanded = rect_expand(inner, max(0.0, stroke.width) / 2)
             if rect_intersection(expanded, rect_expand(stroke.bbox, stroke.width / 2)) is None:
                 continue
-            if any(segment_intersects_rect(segment, expanded) for segment in stroke.segments):
+            # "Crossed" means the stroke passes through the text interior:
+            # a positive clipped length inside the inset text box. Strokes
+            # that merely end on the box boundary (legend swatch tips abut
+            # the glyph bbox with zero gap on Origin exports) are touches
+            # between neighbours, not collisions.
+            if any(segment_interior_length(segment, inner) > 0.2
+                   for segment in stroke.segments):
                 hit_indexes.append(stroke.index)
                 hit_rectangles.append(stroke.bbox)
         if hit_indexes:

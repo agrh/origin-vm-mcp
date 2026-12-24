@@ -76,6 +76,38 @@ PLOT_CODES = {"line": 200, "scatter": 201, "linesym": 202, "column": 203,
               "area": 204, "box": 206, "waterfall": 210, "bar": 215,
               "stackarea": 214, "stackbar": 216, "histogram": 219}
 
+# Nonlinear fitting via Origin's NLF engine. VERIFIED on Origin 2026:
+# `nlbegin` SILENTLY NO-OPS unless `nltree:=<name>` is given, results come
+# from the tree (the `nlr.*` object of older builds does not exist), and
+# everything is wiped by `nlend` -- read results BEFORE nlend.
+# Parameter names are the canonical FDF names (FitFunc/*.FDF `Names=`).
+FIT_FUNCTIONS = {
+    "gauss": ("y0", "xc", "w", "A"),            # AREA form: w=2*sigma, A=area
+    "lorentz": ("y0", "xc", "w", "A"),          # AREA form: w=HWHM*2, A=area
+    "voigt": ("y0", "xc", "A", "wG", "wL"),     # Gaussian/Lorentzian FWHMs
+    "lognormal": ("y0", "xc", "w", "A"),
+    "sine": ("y0", "xc", "w", "A"),
+    "expdec1": ("y0", "A1", "t1"),              # y0 + A1*exp(-x/t1)
+    "expdec2": ("y0", "A1", "t1", "A2", "t2"),
+    "expgrow1": ("y0", "x0", "A1", "t1"),
+    "boltzmann": ("A1", "A2", "x0", "dx"),      # sigmoid (V-J / S-curves)
+    "logistic": ("A1", "A2", "x0", "p"),
+    "hill": ("Vmax", "k", "n"),
+    "allometric1": ("a", "b"),                  # Freundlich isotherm y=a*x^b
+}
+
+# `set <ds> -k <code>` symbol shapes -- every code verified on 2026 by
+# pixel forensics of exported PNGs (0 renders nothing).
+SYMBOL_SHAPE_CODES = {"none": 0, "square": 1, "circle": 2, "triangle_up": 3,
+                      "triangle_down": 4, "diamond": 5, "plus": 6,
+                      "multiply": 7}
+SYMBOL_AUTO_ORDER = ("circle", "square", "triangle_up", "triangle_down",
+                     "diamond", "plus", "multiply")
+
+# `layer.x.ticks` tick direction -- 1/2/3 verified via export forensics
+# (stub ink above vs below the frame line); readback confirmed int storage.
+TICK_DIR_CODES = {"in": 1, "out": 2, "both": 3}
+
 STATE = {
     "token": None,
     "started": time.time(),
@@ -983,6 +1015,49 @@ def _style_dataset(eng, ds, rgb, width):
     return cmds
 
 
+def _resolve_symbol_shape(spec, index=0):
+    """symbol_shape spec -> int code for `set -k`.
+
+    Accepts a shape name, an int code (0-7), or "auto" which rotates the
+    distinct-shape order by curve index (colorblind/print-friendly: curves
+    stay distinguishable when color fails). None means leave untouched.
+    """
+    if spec is None:
+        return None
+    if spec == "auto":
+        spec = SYMBOL_AUTO_ORDER[index % len(SYMBOL_AUTO_ORDER)]
+    if isinstance(spec, bool):
+        raise ValueError("symbol_shape must be a name, code or 'auto'")
+    if isinstance(spec, int):
+        if spec not in range(8):
+            raise ValueError("symbol_shape code %d out of range 0-7" % spec)
+        return spec
+    spec = str(spec).lower()
+    if spec in SYMBOL_SHAPE_CODES:
+        return SYMBOL_SHAPE_CODES[spec]
+    raise ValueError("unknown symbol_shape %r; use one of %s or 'auto'"
+                     % (spec, ", ".join(SYMBOL_SHAPE_CODES)))
+
+
+def _apply_symbol_style(eng, ds, code, size_pt):
+    """Apply `set <ds> -k/-z` symbol shape/size to ONE dataset.
+
+    There is NO readback for symbol shape/size on 2026 (layer.plotN.* and
+    COM DataPlot both dead -- the COM layer cannot even attach outside the
+    interactive session); the sent commands are returned for the caller to
+    verify visually on the next export."""
+    if not ds or ds in ("0", ""):
+        return []
+    cmds = []
+    if code is not None:
+        cmds.append("set %s -k %d;" % (ds, code))
+    if size_pt:
+        cmds.append("set %s -z %g;" % (ds, float(size_pt)))
+    for c in cmds:
+        eng.app.Execute(c)
+    return cmds
+
+
 def op_graph_plots(params):
     """List the dataplots of a graph page's ACTIVE layer via the
     `layer.plotN.name$` readback (verified safe even on damaged pages;
@@ -1142,6 +1217,8 @@ def op_graph_create(params):
     colors = params.get("colors")              # list per ycol or single spec
     width = params.get("width", 2)             # data line width in pt
     errcol = params.get("errcol")              # Y-error column (1-based) or None
+    sym_spec = params.get("symbol_shape")      # None | name | code | "auto" | list
+    sym_size = params.get("symbol_size")       # symbol size in pt (-z)
 
     def work(eng):
         ws = eng.app.FindWorksheet(book)
@@ -1161,11 +1238,12 @@ def op_graph_create(params):
             rng = None
         graphs = []
         code = PLOT_CODES.get(ptype, 201)
-        if colors and len(ycols) > 1:
+        symbols_applied = []
+        if (colors or sym_spec is not None) and len(ycols) > 1:
             # SEQUENTIAL plot: one plotxy per curve (first creates the
-            # page, the rest append via ogl:=), each colored explicitly.
+            # page, the rest append via ogl:=), each styled explicitly.
             # Grouped plotxy masks per-plot `set -c/-cf` styling, so this
-            # is the path that honors the caller's colors.
+            # is the path that honors the caller's colors AND symbols.
             specs = colors if isinstance(colors, list) else [colors] * len(ycols)
             for i, y in enumerate(ycols):
                 iy = ("(%d,%d,%d)" % (xcol, y, int(errcol))) if errcol \
@@ -1191,6 +1269,13 @@ def op_graph_create(params):
             for i, ds in enumerate(_plot_names(eng)[:len(ycols)]):
                 rgb = _color_rgb(specs[i] if i < len(specs) else None)
                 _style_dataset(eng, ds, rgb, width)
+                spec = sym_spec[i] if isinstance(sym_spec, list) \
+                    else sym_spec
+                scode = _resolve_symbol_shape(spec, i)
+                sym_cmds = _apply_symbol_style(eng, ds, scode, sym_size)
+                if sym_cmds:
+                    symbols_applied.append({"dataset": ds,
+                                            "shape_code": scode})
         elif len(ycols) > 1:
             # GROUP plot: one plotxy call draws all curves and Origin's
             # built-in color list cycles automatically (the only reliable
@@ -1213,13 +1298,24 @@ def op_graph_create(params):
             ds = _read_active_dataset(eng)
             rgb = _color_rgb(colors[0] if isinstance(colors, list) else colors)
             sent = _style_dataset(eng, ds, rgb, width)
+            if sym_spec is not None:
+                spec = sym_spec[0] if isinstance(sym_spec, list) else sym_spec
+                scode = _resolve_symbol_shape(spec, 0)
+                sym_cmds = _apply_symbol_style(eng, ds, scode, sym_size)
+                if sym_cmds:
+                    symbols_applied.append({"dataset": ds,
+                                            "shape_code": scode})
             graphs.append({"graph": str(eng.app.LTStr("%H")),
                            "plot_code": code,
                            "dataset": ds, "styled": sent})
         for graph in graphs:
             eng.app.Execute("win -a %s;" % graph["graph"])
             graph["frame"] = _set_four_sided_frame(eng)
-        return {"graphs": graphs, "plot_type_requested": ptype}
+        result = {"graphs": graphs, "plot_type_requested": ptype}
+        if symbols_applied:
+            # no readback exists for -k/-z; verify visually on the next export
+            result["symbols"] = symbols_applied
+        return result
     return _run(work)
 
 
@@ -1238,6 +1334,8 @@ def op_graph_add_plot(params):
     color = params.get("color")
     width = params.get("width", 2)             # data line width in pt
     errcol = params.get("errcol")              # Y-error column (1-based) or None
+    sym_spec = params.get("symbol_shape")      # None | name | code | "auto"
+    sym_size = params.get("symbol_size")       # symbol size in pt (-z)
 
     def work(eng):
         ws = eng.app.FindWorksheet(book)
@@ -1264,12 +1362,20 @@ def op_graph_add_plot(params):
             ds = _read_active_dataset(eng)  # last resort
         rgb = _color_rgb(color)
         sent = _style_dataset(eng, ds, rgb, width)
+        scode = None
+        if sym_spec is not None:
+            # "auto" rotates by the new plot's index in the layer
+            scode = _resolve_symbol_shape(sym_spec, max(0, len(names) - 1))
+            _apply_symbol_style(eng, ds, scode, sym_size)
         eng.app.Execute("win -a %s;" % graph)     # keep graph active for legend
         frame = _set_four_sided_frame(eng)
         # NOTE: plotxy's Execute rc is UNRELIABLE (False even when the curve
         # is created). Never raise here; the caller verifies visually.
-        return {"graph": graph, "append_rc": bool(rc),
-                "dataset": ds, "styled": sent, "frame": frame}
+        out = {"graph": graph, "append_rc": bool(rc),
+               "dataset": ds, "styled": sent, "frame": frame}
+        if scode is not None:
+            out["symbol"] = {"dataset": ds, "shape_code": scode}
+        return out
     return _run(work)
 
 
@@ -1498,6 +1604,34 @@ def op_publication_style(params):
                          ("y_minor_ticks", "layer.y.minorTicks")):
             if params.get(key) is not None:
                 ex("%s = %s;" % (var, params[key]), var)
+
+        # Tick direction: 1=in, 2=out, 3=both (verified on 2026 via export
+        # forensics; readback is an int).
+        tick_dir = params.get("tick_dir")
+        if tick_dir:
+            td_code = TICK_DIR_CODES.get(str(tick_dir).lower())
+            if not td_code:
+                raise ValueError("tick_dir must be one of %s"
+                                 % ", ".join(TICK_DIR_CODES))
+            ex("layer.x.ticks = %d;" % td_code, "layer.x.ticks")
+            ex("layer.y.ticks = %d;" % td_code, "layer.y.ticks")
+
+        # Font family: obj.font$ strings are WRITE-ONLY on 2026 (readback
+        # is always empty), so fonts go through the numeric IDs that DO
+        # read back: font("<name>") resolves the id, xb/yl/legend and the
+        # tick-label label.font properties store it verbatim (probe:
+        # Arial=38, Times New Roman=210 in one session).
+        font_family = params.get("font")
+        if font_family:
+            fam = str(font_family).replace('"', "").strip()
+            eng.app.Execute('double __fit_fid = font("%s");' % fam)
+            fid = float(eng.app.LTVar("__fit_fid"))
+            if fid <= 0:
+                raise ValueError("font not found on Origin: %r" % fam)
+            readback["font_id"] = int(fid)
+            for var in ("xb.font", "yl.font", "legend.font",
+                        "layer.x.label.font", "layer.y.label.font"):
+                ex("%s = %d;" % (var, int(fid)), var)
 
         # per-plot line width: appended curves are only addressable by name
         width = params.get("line_width_pt")
@@ -2124,6 +2258,167 @@ def op_fit_linear(params):
     return _run(work)
 
 
+def op_fit_curve(params):
+    """Nonlinear least squares via Origin's NLF engine (nlbegin/nlfit).
+
+    VERIFIED mechanism on Origin 2026 (probes 2026-12-25):
+      - `nlbegin` silently no-ops without `nltree:=<name>`;
+      - results live in the tree (no `nlr.*` object on 2026) and are WIPED
+        by `nlend` -- everything is read before nlend;
+      - `tt.<param>` assignments before `nlfit` are honored as p0 while
+        auto-initialization stays on for the rest;
+      - fitstatus "100" = converged, negative codes = failure;
+      - `fity = fit(fitx);` generates the fitted curve (used for draw_to).
+
+    The kept rows are copied into a temp workbook (numeric rows within
+    [x_from, x_to]), so arbitrary x windows / gaps / non-monotonic x are
+    handled uniformly and the source book is never touched. The temp book
+    is deleted after the fit; the fit curve (if drawn) goes into its own
+    padded >=5-row book via the op_fit_linear recipe.
+
+    errcol enables instrumental weighting (weight:=ins) with the error
+    column as 1/sigma^2. p0 keys must be the function's canonical parameter
+    names (FIT_FUNCTIONS). Returns converged=False (with fitstatus) instead
+    of raising when the engine fails to converge -- callers must not use
+    the parameters of a non-converged fit.
+    """
+    book = params["book"]
+    xcol = int(params.get("xcol", 1))
+    ycol = int(params.get("ycol", 2))
+    errcol = params.get("errcol")
+    function = str(params.get("function", "gauss")).lower()
+    x_from = params.get("x_from")
+    x_to = params.get("x_to")
+    p0 = params.get("p0") or {}
+    draw_to = params.get("draw_to")
+    max_rows = int(params.get("max_rows", 500000))
+
+    if function not in FIT_FUNCTIONS:
+        raise ValueError("unknown function %r; available: %s"
+                         % (function, ", ".join(sorted(FIT_FUNCTIONS))))
+    pnames = FIT_FUNCTIONS[function]
+    for key in p0:
+        if key not in pnames:
+            raise ValueError("p0 key %r is not a parameter of %s (use: %s)"
+                             % (key, function, ", ".join(pnames)))
+
+    def work(eng):
+        ws = eng.app.FindWorksheet(book)
+        if ws is None:
+            raise RuntimeError("worksheet not found: %s" % book)
+        cols = [eng.app.GetWorksheet(book, 0, c - 1, max_rows - 1, c - 1)
+                for c in ((xcol, ycol) + ((errcol,) if errcol else ()))]
+        if not cols[0] or not cols[1]:
+            raise RuntimeError("no data in columns %d/%d of %s"
+                               % (xcol, ycol, book))
+        rows, dropped = [], 0
+        for i in range(min(len(c) for c in cols)):
+            vals = [c[i][0] if c[i] else None for c in cols]
+            if not all(isinstance(v, (int, float)) for v in vals[:2]) or \
+               (errcol and not isinstance(vals[2], (int, float))):
+                dropped += 1
+                continue
+            if x_from is not None and vals[0] < x_from:
+                dropped += 1
+                continue
+            if x_to is not None and vals[0] > x_to:
+                dropped += 1
+                continue
+            rows.append([float(v) for v in vals])
+        if len(rows) <= len(pnames):
+            raise RuntimeError("only %d usable rows for %s (%d parameters); "
+                               "fit is underdetermined"
+                               % (len(rows), function, len(pnames)))
+
+        eng.app.Execute("win -t data;")
+        tbook = str(eng.app.LTStr("%H"))
+        tws = eng.app.FindWorksheet(tbook)
+        tws.Activate()
+        put_ok = eng.app.PutWorksheet(tbook, rows, 0, 0)
+        if not put_ok:
+            raise RuntimeError("PutWorksheet failed for the fit staging book")
+        fitcol = len(rows[0]) + 1               # fitted-y column
+        if errcol:
+            eng.app.Execute("wks.col3.type = 5;")   # Y-error designation
+        iy = "(1,2,3)" if errcol else "(1,2)"
+        weight = " weight:=ins" if errcol else ""
+        eng.app.Execute("nlbegin iy:=%s func:=%s nltree:=tt%s;"
+                        % (iy, function, weight))
+        for pname, val in p0.items():
+            eng.app.Execute("tt.%s = %.12g;" % (pname, float(val)))
+        eng.app.Execute("nlfit;")
+
+        status = str(eng.app.LTStr("tt.fitstatus1$")).strip()
+        out = {
+            "function": function, "book": book, "xcol": xcol, "ycol": ycol,
+            "errcol": errcol,
+            "converged": status == "100", "fitstatus": status,
+            "n": int(float(eng.app.LTVar("tt.pts1"))),
+            "niter": int(float(eng.app.LTVar("tt.niter"))),
+            "params": {}, "staging_book": tbook, "rows_dropped": dropped,
+        }
+        for key, var in (("r2", "tt.cod1"), ("adj_r2", "tt.adjr1"),
+                         ("ssr", "tt.ssr1"), ("dof", "tt.dof1"),
+                         ("rmse", "tt.rmse"), ("chi2", "tt.chisqr1")):
+            try:
+                out[key] = round(float(eng.app.LTVar(var)), 8)
+            except Exception:                      # noqa: BLE001
+                pass
+        for pname in pnames:
+            v = float(eng.app.LTVar("tt.%s" % pname))
+            e = float(eng.app.LTVar("tt.e_%s" % pname))
+            out["params"][pname] = {"value": round(v, 8),
+                                    "err": round(e, 8)}
+        if not out["converged"]:
+            out["warning"] = ("NLFit did not converge (fitstatus=%s); the "
+                              "parameters are the stuck initial values -- "
+                              "do not report them as results" % status)
+
+        if draw_to:
+            eng.app.Execute("win -a %s;" % draw_to)
+            gname = str(eng.app.LTStr("%H"))
+            if gname != draw_to:
+                raise RuntimeError("graph not found or not active: %s"
+                                   % draw_to)
+            eng.app.Execute("win -a %s;" % tbook)
+            eng.app.Execute("wks.addcol;")
+            eng.app.Execute("range fitx = 1, fity = %d;" % fitcol)
+            eng.app.Execute("fity = fit(fitx);")
+            fy = eng.app.GetWorksheet(tbook, 0, fitcol - 1,
+                                      len(rows) - 1, fitcol - 1)
+            fvals = [r[0] for r in fy if isinstance(r[0], (int, float))]
+            if not fvals:
+                raise RuntimeError("fit(fitx) produced no fitted values")
+            # >=5-row padded book (NaN gaps + repeated segment): a 2-row
+            # book creates a "zombie" plot that never renders on reopen.
+            nan = float("nan")
+            xs = [r[0] for r in rows]
+            prows = [[xs[0], fvals[0]], [nan, nan], [xs[-1], fvals[-1]],
+                     [nan, nan], [xs[0], fvals[0]], [xs[-1], fvals[-1]]]
+            eng.app.Execute("win -t data;")
+            fbook = str(eng.app.LTStr("%H"))
+            eng.app.Execute('col(1)[L]$ = "x_fit"; col(2)[L]$ = "y_fit";')
+            eng.app.PutWorksheet(fbook, prows, 0, 0)
+            eng.app.FindWorksheet(fbook).Activate()
+            eng.app.Execute("plotxy iy:=(1,2) plot:=200 ogl:=[%s]1!;"
+                            % draw_to)
+            eng.app.Execute("win -a %s;" % draw_to)
+            names = _plot_names(eng)
+            ds = names[-1] if names else "%s_B" % fbook
+            eng.app.Execute("set %s -c color(220,0,0); "
+                            "set %s -cf color(220,0,0); "
+                            "set %s -w 750;" % (ds, ds, ds))
+            out["fit_line"] = {"book": fbook, "dataset": ds,
+                               "graph": draw_to,
+                               "endpoints": [[xs[0], fvals[0]],
+                                             [xs[-1], fvals[-1]]]}
+
+        eng.app.Execute("nlend;")
+        eng.app.Execute("win -cd %s;" % tbook)   # drop the staging book
+        return out
+    return _run(work)
+
+
 def op_labtalk(params):
     script = params["script"]
     read = params.get("read", {})          # {var: "num"|"str"}
@@ -2153,6 +2448,7 @@ OPS = {
     "heatmap": op_heatmap,
     "heatmap_style": op_heatmap_style,
     "fit_linear": op_fit_linear,
+    "fit_curve": op_fit_curve,
     "graph_add_plot": op_graph_add_plot,
     "graph_merge": op_graph_merge,
     "placeholder_panel": op_placeholder_panel,

@@ -170,6 +170,39 @@ class PdfAuditTests(unittest.TestCase):
         self.assertEqual(report["visible_text_box_count"],
                          report["text_trace_count"])
 
+    def test_origin_legend_swatch_is_not_false_positive(self):
+        # Real Origin 2026 export of a graph with a bordered legend: each
+        # legend row starts with a blank-glyph trace; dropping whitespace-only
+        # traces used to orphan the following "G"/"p" dict spans into bloated
+        # phantom texts that the legend frame and swatch tips then "crossed"
+        # (4 false text-stroke FAILs on every bordered legend).  The swatch
+        # tip also only TOUCHES the glyph bbox -- a touch is not a crossing.
+        fixture = REPO / "tests" / "fixtures" / "origin_legend_swatch.pdf"
+        report = self.host._audit_pdf(fixture)
+        self.assertEqual(report["verdict"], "PASS", report["findings"])
+        self.assertEqual(report["summary"]["fail"], 0)
+        self.assertEqual(report["visible_text_box_count"],
+                         report["text_trace_count"])
+
+    def test_swatch_tip_touching_text_is_not_a_crossing(self):
+        # A stroke that ENDS exactly at the glyph bbox edge (how Origin draws
+        # legend swatch lines) must not count as "text is crossed by"; the
+        # same line pushed through the glyph interior must still fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "touch.pdf"
+            doc = self.fitz.open()
+            page = doc.new_page(width=200, height=120)
+            page.insert_text((100, 50), "G")
+            rect = page.search_for("G")[0]
+            mid_y = (rect.y0 + rect.y1) / 2
+            page.draw_line((40, mid_y), (rect.x0, mid_y))   # ends AT the bbox
+            doc.save(path)
+            doc.close()
+            report = self.host._audit_pdf(path)
+            self.assertNotIn("text-stroke",
+                             [f["kind"] for f in report["findings"]],
+                             report["findings"])
+
 
 if __name__ == "__main__":
     unittest.main()

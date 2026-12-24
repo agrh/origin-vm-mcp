@@ -292,6 +292,51 @@ def scan2d(o):
     return r2
 
 
+@fig
+def peakfit(o):
+    """Peak fitting (PSD/Raman/XPS peaks): Origin NLF gauss fit with
+    parameter values + standard errors; fitted curve drawn over the data.
+    Exercises the 2026-12 features end to end: auto-distinct symbols,
+    tick_dir, font family and the fresh-rebuild legend recipe."""
+    o.new_project()
+    import math
+    xs = [round(0.25 * i, 3) for i in range(41)]
+    ys = [round(2.0 * math.exp(-((x - 5.0) ** 2) / (2 * 1.2 ** 2))
+                + 0.3 + 0.01 * math.sin(2.7 * x), 6) for x in xs]
+    book = o.call("data_load", {"data": [[x, y] for x, y in zip(xs, ys)],
+                                "column_names": ["shift", "intensity"]})["book"]
+    g = o.call("graph_create", {"book": book, "ycols": [2],
+                                "plot_type": "linesym",
+                                "colors": ["npg_navy"], "width": 1.5,
+                                "symbol_shape": "auto",
+                                "symbol_size": 8})["graphs"][0]["graph"]
+    fit = o.call("fit_curve", {"book": book, "function": "gauss",
+                               "draw_to": g})
+    if not fit["converged"]:
+        raise RuntimeError("demo gauss fit did not converge: %s" % fit)
+    fitbook = fit["fit_line"]["book"]
+    o.call("legend_set", {"graph": g, "labels": [
+        {"book": book, "col": 2, "label": "Gaussian dataset"},
+        {"book": fitbook, "col": 2, "label": "Gauss fit"}]})
+    # re-labeling leaves a stale legend box on 2026 -> rebuild fresh
+    o.call("labtalk", {"script": "win -a %s; label -r legend; "
+                      "legend.fsize = 12; legend -r; "
+                      "legend_x = 7.2; legend_y = 2.65;" % g})
+    o.style(graph=g, x_title="Raman shift (cm-1)",
+            y_title="Intensity (a.u.)")
+    o.call("publication_style", {"graph": g, "title_size_pt": 16,
+                                 "tick_size_pt": 13, "legend_size_pt": 12,
+                                 "line_width_pt": 1.5, "tick_dir": "in",
+                                 "font": "Arial"})
+    print("    gauss: xc=%.3f+-%.3f w=%.3f A=%.3f r2=%.4f n=%d"
+          % (fit["params"]["xc"]["value"], fit["params"]["xc"]["err"],
+             fit["params"]["w"]["value"], fit["params"]["A"]["value"],
+             fit["r2"], fit["n"]))
+    r = o.export(g, "peakfit")
+    o.save("demo")
+    return r
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")

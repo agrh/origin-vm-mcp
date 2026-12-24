@@ -45,6 +45,22 @@ allowed. Ask about error bars / units / semantics when unclear.
 ## 11. Training loss / RMSE
 - step + loss columns (train/test), often log-log
 
+## 12. Peak fitting (spectra: PSD, Raman, XPS, XRD peaks)
+- `fit_curve(function="gauss"|"lorentz"|"voigt"|"lognormal", x_from=, x_to=)`
+  restricts the fit to one peak region; returns values + standard errors +
+  r2 + converged
+- CAUTION: Origin's gauss/lorentz/lognormal are AREA-normalized —
+  report A as peak area; gauss w = 2·sigma; voigt wG/wL = FWHMs
+- `draw_to` overlays the fitted curve (crimson line); peak centre/height/
+  area then annotate the figure with the fitted numbers
+
+## 13. Adsorption / Freundlich isotherm
+- uptake vs pressure (log-x common): `fit_curve(function="allometric1")`
+  -> q = a·p^b, report a/b with errors (b ≈ 1 Henry, b < 1 saturation)
+- S-shaped V-J / sorption curves -> `function="boltzmann"` (A1, A2, x0, dx)
+  or `logistic`; kinetics decays -> `expdec1`/`expdec2` (t1/t2 time constants)
+- weighted data: `errcol=` (instrumental 1/σ² weighting)
+
 ## Journal layout defaults
 - 89 mm single-column / 183 mm double-column; export TIF/PDF at 600 dpi
 - fonts >= 8 pt, lines >= 1 pt, color-blind-safe palettes (NPG default)

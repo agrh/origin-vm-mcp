@@ -207,15 +207,17 @@ startup_timeout_sec = 60
 | `data_from_file` | 导入 CSV/TXT（含空白分隔的 `.dat`），带行数完整轮询；**拒绝错列数（ragged）CSV**（错位列会静默画出空白/平线图），混合文本/数字列与"引号内含换行"（impasc 会截断）给警告 |
 | `worksheet_read` | 回读数据用于校验 |
 | `worksheet_stats` | 列级统计（n/数值/文本/min/max/mean），走 COM 读取——损坏工程上安全（LabTalk `stat` 会崩 Origin） |
-| `graph_create` | 绘制列；`plot_type` line/scatter/linesym/column/area/histogram/box/waterfall/bar/stackarea/stackbar；`errcol` 给曲线加 Y 误差棒；多列自动 group plot（内置彩色循环），显式 `colors` 时逐线上色 |
-| `graph_add_plot` | 向已有图页追加曲线（`errcol` 同样支持） |
+| `graph_create` | 绘制列；`plot_type` line/scatter/linesym/column/area/histogram/box/waterfall/bar/stackarea/stackbar；`errcol` 给曲线加 Y 误差棒；`symbol_shape`（形状名 / 代码 0-7 / `"auto"` = 每条曲线自动分配不同形状）+ `symbol_size`（pt）；请求 colors 或符号时多曲线改走逐线绘制路径（逐线样式生效） |
+| `graph_add_plot` | 向已有图页追加曲线（`errcol`、`symbol_shape`、`symbol_size` 同样支持） |
 | `heatmap` | 二维场图：等高线/热图——直接传二维网格数组，或传工作表的 x/y/z 三列（二维参数扫描的常见输出）。文本 X/Y 列会成为分类轴（精确网格单元）；`label` 设置图上标注的数据标识（如 `"Z"`），`template` 选择 Origin 图模板（如 `Heat_Map_With_Labels` 生成带数值标注的热图） |
 | `heatmap_style` | 设置热图/等高线样式：`palette`（.pal 文件）、`zmin`/`zmax`、显式色带边界 `levels`（非线性色标，如 matplotlib TwoSlopeNorm）、单元格标注 `label_form`/`label_size`，以及 Origin `Spectrum1` 色标控制（标题、字号/小数位、自定义刻度、色条宽度/间距/位置）；全部回读校验 |
 | `fit_linear` | 闭式线性回归（返回 slope/intercept/r²/n，可用 `x_from`/`x_to` 限定区间，如 Arrhenius 高温段）；`draw_to` 把拟合线画进已有图页（≥5 行补齐书，避免保存后不渲染） |
+| `fit_curve` | 基于 Origin NLF 引擎的非线性最小二乘：gauss/lorentz/voigt/lognormal/sine、expdec1/expdec2/expgrow1、boltzmann/logistic/hill、allometric1（Freundlich 等温线）。返回参数值 + 标准误差 + r²/adj_r²/ssr/dof/rmse 与 `converged`（未收敛的参数不可作为结果报告）；`p0` 按规范参数名给初值，`errcol` 仪器加权，`x_from`/`x_to` 限定拟合窗口，`draw_to` 把拟合曲线画成深红线 |
 | `graph_style` | 四边框（`frame="box"`，默认）、轴标题、范围、图例——每项设置都经 **LabTalk 回读验证** |
-| `publication_style` | 一次调用完成期刊风格：轴标题/刻度/图例字号、主次刻度间隔、逐曲线线宽（**单位 point**，内部换算为 Origin `set -w` 单位）、四边框（`box=0` 去除边框）、可选 `page_width_cm`/`page_height_cm`（解除 `page.kar` 比例锁定并在 printer dots 下设置 `page.width/height`）；全部回读校验 |
+| `publication_style` | 一次调用完成期刊风格：轴标题/刻度/图例字号、主次刻度间隔、逐曲线线宽（**单位 point**，内部换算为 Origin `set -w` 单位）、四边框（`box=0` 去除边框）、`tick_dir`（in/out/both）、`font`（字族——走数字字体 ID，2026 上 `font$` 字符串只写不可读）、可选 `page_width_cm`/`page_height_cm`（解除 `page.kar` 比例锁定并在 printer dots 下设置 `page.width/height`）；全部回读校验 |
 | `graph_export` | PNG 内嵌返回 + pdf/tif；**真 600 dpi**（Origin 导出矢量 PDF，宿主机用 `pdftoppm` 栅格化）；`out_dir` 必须在 `/Users/<user>` 下；`blank_check` 之外新增**最终 PDF 碰撞审计**（文字/文字、文字/曲线、文字/边框、越界）。失败默认阻止交付并写 overlay PDF；`allow_failed_audit=True` 仅用于调试 |
 | `figure_audit` | 用 vendored Apache-2.0 检查器审计任意最终 PDF；可写 overlay；strict 模式把 WARN 也视为阻断 |
+| `graph_export_all` | 批量预览：把当前工程的所有图页导出到 `out_dir`（逐图 JSON：ok/size/`blank_check`，不内嵌图片）；交付图仍走 `graph_export` 的审计闸门 |
 | `graph_plots` | 列出图页的 dataplot（序号+数据集名）——建图/追加/保存重开后的在图校验 |
 | `legend_set` | 经重生成通道重建图例（每行都有 swatch）：列标签、1/2 列配对（`\l(n) %(n)` 自动标签）、附加注记行、数据坐标定位 |
 | `graph_inspect` | 轴/标题/图例/四边框状态/图层几何的确定性回读 |

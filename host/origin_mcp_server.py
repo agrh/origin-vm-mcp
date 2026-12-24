@@ -39,7 +39,12 @@ mcp = FastMCP(
         "Specialized plots: heatmap/contour from a 2-D grid or XYZ triads "
         "(heatmap), error bars via errcol on graph_create/graph_add_plot, "
         "histogram/box/waterfall/stackarea/stackbar via plot_type, verified "
-        "linear regression via fit_linear (optionally draws the fit line). "
+        "linear regression via fit_linear and nonlinear least squares "
+        "(gauss/lorentz/voigt/expdec/boltzmann/hill/logistic/allometric1...) "
+        "via fit_curve (returns parameter values + errors + R2; optionally "
+        "draws the fitted curve). Per-curve symbols: symbol_shape "
+        "(name/code/'auto') + symbol_size on graph_create/graph_add_plot. "
+        "publication_style also takes tick_dir (in/out/both) and font. "
         "Host paths under /Users/dfan are mapped to the VM automatically. "
         "LabTalk executed here is verified by readback, not by Execute()'s "
         "return value. Verify plots with graph_plots and sheets with "
@@ -152,7 +157,9 @@ def origin_status() -> str:
 
 @mcp.tool()
 def project_new() -> str:
-    """Start a new empty Origin project."""
+    """Start a new empty Origin project. DESTRUCTIVE: this discards the whole
+    current Origin session (all books/graphs, including unsaved work) -- warn
+    the user and get confirmation when Origin may hold unsaved work."""
     return json.dumps(_require_ok(_call("project_new", {})), ensure_ascii=False)
 
 
@@ -232,24 +239,30 @@ def worksheet_read(book: str, max_rows: int = 50) -> str:
 @mcp.tool()
 def graph_create(book: str, ycols: list = None, xcol: int = 1,
                  plot_type: str = "scatter", colors: list = None,
-                 width: float = 2, errcol: int = None) -> str:
-    """Create a graph from worksheet `book`. `ycols` are Y column numbers (1-based); `plot_type` in {line, scatter, linesym, column, area, histogram, box, waterfall, bar, stackarea, stackbar}. `errcol` = 1-based Y-error column -> the curve gets error bars (plot type becomes the (x,y,err) form; histogram/box ignore it). `colors` (one per ycol, or a single spec) accepts NPG names (npg_red/...), palette indices, or [r,g,b]. `width` = data line width in pt (default 2; ignored for grouped multi-curve plots and scatters). Returns the graph page names."""
+                 width: float = 2, errcol: int = None,
+                 symbol_shape=None, symbol_size: float = None) -> str:
+    """Create a graph from worksheet `book`. `ycols` are Y column numbers (1-based); `plot_type` in {line, scatter, linesym, column, area, histogram, box, waterfall, bar, stackarea, stackbar}. `errcol` = 1-based Y-error column -> the curve gets error bars (plot type becomes the (x,y,err) form; histogram/box ignore it). `colors` (one per ycol, or a single spec) accepts NPG names (npg_red/...), palette indices, or [r,g,b]. `width` = data line width in pt (default 2; ignored for grouped multi-curve plots and scatters). `symbol_shape`: one of none/square/circle/triangle_up/triangle_down/diamond/plus/multiply, an int code 0-7, or "auto" (= distinct shape per curve, colorblind/print-friendly); a list gives one per ycol. `symbol_size` = symbol size in pt. Requesting symbols or colors switches multi-curve plots to the sequential path (per-curve styling honored). Returns the graph page names."""
     return json.dumps(_require_ok(_call(
         "graph_create", {"book": book, "ycols": ycols or [2], "xcol": xcol,
                          "plot_type": plot_type, "colors": colors,
-                         "width": width, "errcol": errcol})),
+                         "width": width, "errcol": errcol,
+                         "symbol_shape": symbol_shape,
+                         "symbol_size": symbol_size})),
         ensure_ascii=False)
 
 
 @mcp.tool()
 def graph_add_plot(book: str, graph: str, ycol: int, xcol: int = 1,
                    plot_type: str = "scatter", color=None,
-                   width: float = 2, errcol: int = None) -> str:
-    """Append a curve to an EXISTING graph layer. `color` is an NPG name (npg_red/npg_cyan/npg_teal/npg_navy/npg_orange/npg_grayblue/npg_mint/npg_crimson/npg_brown/npg_sand/black/gray), an index into that palette, or [r,g,b]. `errcol` = 1-based Y-error column -> error bars on the appended curve. `width` = data line width in pt (default 2)."""
+                   width: float = 2, errcol: int = None,
+                   symbol_shape=None, symbol_size: float = None) -> str:
+    """Append a curve to an EXISTING graph layer. `color` is an NPG name (npg_red/npg_cyan/npg_teal/npg_navy/npg_orange/npg_grayblue/npg_mint/npg_crimson/npg_brown/npg_sand/black/gray), an index into that palette, or [r,g,b]. `errcol` = 1-based Y-error column -> error bars on the appended curve. `width` = data line width in pt (default 2). `symbol_shape`: none/square/circle/triangle_up/triangle_down/diamond/plus/multiply, an int code 0-7, or "auto" (= next distinct shape by curve index); `symbol_size` = symbol size in pt."""
     return json.dumps(_require_ok(_call(
         "graph_add_plot", {"book": book, "graph": graph, "ycol": ycol,
                            "xcol": xcol, "plot_type": plot_type,
-                           "color": color, "width": width, "errcol": errcol})),
+                           "color": color, "width": width, "errcol": errcol,
+                           "symbol_shape": symbol_shape,
+                           "symbol_size": symbol_size})),
         ensure_ascii=False)
 
 
@@ -300,6 +313,43 @@ def heatmap_style(graph: str = None, palette: str = None,
         colorbar_height=colorbar_height).items() if v is not None}
     return json.dumps(_require_ok(_call("heatmap_style", params)),
                       ensure_ascii=False)
+
+
+@mcp.tool()
+def fit_curve(book: str, function: str = "gauss", xcol: int = 1,
+              ycol: int = 2, errcol: int = None, x_from: float = None,
+              x_to: float = None, p0: dict = None,
+              draw_to: str = None) -> str:
+    """Nonlinear least squares via Origin's NLF engine on worksheet columns.
+    Returns parameter VALUES + standard ERRORS + stats (r2, adj_r2, ssr, dof,
+    rmse, n, niter, converged, fitstatus). Only use results when
+    converged == true (fitstatus "100"); a failed fit returns the stuck
+    initial values with a warning instead of raising.
+
+    `function` (Origin built-ins, canonical parameter names in parens):
+      gauss/lorentz/lognormal (y0, xc, w, A)   AREA-normalized forms:
+          gauss: w = 2*sigma, A = peak area; lorentz: w = 2*HWHM
+      voigt (y0, xc, A, wG, wL)                wG/wL = Gaussian/Lorentzian FWHM
+      sine (y0, xc, w, A)
+      expdec1 (y0, A1, t1)                     y0 + A1*exp(-x/t1)
+      expdec2 (y0, A1, t1, A2, t2)
+      expgrow1 (y0, x0, A1, t1)
+      boltzmann (A1, A2, x0, dx)               sigmoid (V-J / S curves)
+      logistic (A1, A2, x0, p)
+      hill (Vmax, k, n)
+      allometric1 (a, b)                       Freundlich isotherm y=a*x^b
+
+    `p0` = {"param_name": value} initial guesses (other params keep Origin's
+    auto-initialization). `x_from`/`x_to` restrict the fitted X window
+    (non-numeric rows are always dropped). `errcol` = 1-based Y-error column
+    -> instrumental weighting (weight:=ins). `draw_to` = an existing graph
+    name -> draws the fitted curve as a crimson line (padded >=5-row book
+    recipe). NEVER report fit parameters without checking `converged`."""
+    return json.dumps(_require_ok(_call(
+        "fit_curve", {"book": book, "function": function, "xcol": xcol,
+                      "ycol": ycol, "errcol": errcol, "x_from": x_from,
+                      "x_to": x_to, "p0": p0 or {}, "draw_to": draw_to})),
+        ensure_ascii=False)
 
 
 @mcp.tool()
@@ -359,15 +409,17 @@ def publication_style(graph: str = None, title_size_pt: float = None,
                       y_tick_inc: float = None, x_minor_ticks: int = None,
                       y_minor_ticks: int = None, box: int = 1,
                       page_width_cm: float = None,
-                      page_height_cm: float = None) -> str:
-    """Apply a journal-figure style in ONE call: axis-title / tick / legend font sizes (pt), major & minor tick steps, per-plot line width in POINTS (converted to Origin's internal `set -w` units), four-sided frame (box=0 removes the frame), optional page size in cm (unlocks the page aspect ratio via page.kar=0 and sets page.width/height in printer dots). Every value is read back and returned."""
+                      page_height_cm: float = None, tick_dir: str = None,
+                      font: str = None) -> str:
+    """Apply a journal-figure style in ONE call: axis-title / tick / legend font sizes (pt), major & minor tick steps, per-plot line width in POINTS (converted to Origin's internal `set -w` units), four-sided frame (box=0 removes the frame), optional page size in cm (unlocks the page aspect ratio via page.kar=0 and sets page.width/height in printer dots). `tick_dir` = "in"/"out"/"both" (verified 1/2/3 codes). `font` = font family (e.g. "Arial", "Times New Roman") applied to axis titles, legend and tick labels via numeric font IDs (font$ strings are write-only on 2026). Every value is read back and returned."""
     params = {k: v for k, v in dict(
         graph=graph, title_size_pt=title_size_pt, tick_size_pt=tick_size_pt,
         legend_size_pt=legend_size_pt, line_width_pt=line_width_pt,
         x_tick_inc=x_tick_inc, y_tick_inc=y_tick_inc,
         x_minor_ticks=x_minor_ticks, y_minor_ticks=y_minor_ticks,
         box=box, page_width_cm=page_width_cm,
-        page_height_cm=page_height_cm).items() if v is not None}
+        page_height_cm=page_height_cm, tick_dir=tick_dir,
+        font=font).items() if v is not None}
     return json.dumps(_require_ok(_call("publication_style", params)),
                       ensure_ascii=False)
 
@@ -465,6 +517,34 @@ def graph_export(graph: str = None, fmt: str = "png",
                 res["dpi_error"] = str(e)[:120]
         meta = json.dumps(res, ensure_ascii=False)
         return Image(data=png), meta
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def graph_export_all(out_dir: str = "/Users/dfan/origin_figs",
+                     fmt: str = "png") -> str:
+    """Export EVERY graph page of the current project into `out_dir` in one
+    call (preview/batch check). Each entry gets ok/size plus a blank_check
+    verdict; the JSON is returned without inline images. This is the bulk
+    preview path -- Origin's default raster resolution applies; DELIVERABLE
+    figures must still go through graph_export (true-dpi PNG + blocking
+    PDF collision audit)."""
+    res = _require_ok(_call("graph_export_all", {"dir": out_dir,
+                                                 "fmt": fmt}))
+    for entry in res.get("exported", []):
+        path = entry.get("host_file")
+        if entry.get("ok") and path and os.path.exists(path):
+            try:
+                with open(path, "rb") as f:
+                    entry["blank_check"] = _blank_stats(f.read())
+            except Exception as e:   # noqa: BLE001
+                entry["blank_check"] = {"blank_check": "unavailable: %s"
+                                        % str(e)[:80]}
+    blanks = [e["graph"] for e in res.get("exported", [])
+              if e.get("blank_check", {}).get("blank")]
+    if blanks:
+        res["warning"] = ("blank-looking exports: %s -- these pages likely "
+                          "have no renderable plots" % ", ".join(blanks))
     return json.dumps(res, ensure_ascii=False)
 
 

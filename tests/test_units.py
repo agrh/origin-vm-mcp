@@ -110,8 +110,32 @@ def test_linfit():
     print("PASS test_linfit (3 cases)")
 
 
+def test_symbol_shape_and_fit_tables():
+    # symbol_shape: names, int codes, "auto" rotation, rejections
+    assert origin_api._resolve_symbol_shape("circle") == 2
+    assert origin_api._resolve_symbol_shape("SQUARE") == 1
+    assert origin_api._resolve_symbol_shape(7) == 7
+    assert origin_api._resolve_symbol_shape(None) is None
+    assert [origin_api._resolve_symbol_shape("auto", i)
+            for i in range(7)] == [2, 1, 3, 4, 5, 6, 7]   # auto order
+    for bad in ("star", 8, -1, True):
+        try:
+            origin_api._resolve_symbol_shape(bad)
+            raise AssertionError("%r must raise" % (bad,))
+        except ValueError:
+            pass
+    # every FIT_FUNCTIONS entry: non-empty unique canonical param names;
+    # tick_dir codes exactly the probe-verified 1/2/3
+    for fn, params in origin_api.FIT_FUNCTIONS.items():
+        assert params and len(set(params)) == len(params), (fn, params)
+    assert origin_api.TICK_DIR_CODES == {"in": 1, "out": 2, "both": 3}
+    assert origin_api.SYMBOL_SHAPE_CODES["none"] == 0
+    print("PASS test_symbol_shape_and_fit_tables (3 groups)")
+
+
 if __name__ == "__main__":
     test_open_matches()
     test_validate_csv()
     test_linfit()
+    test_symbol_shape_and_fit_tables()
     print("ALL UNIT TESTS PASS")
